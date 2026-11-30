@@ -1,7 +1,5 @@
 /* 本文件由 出图.html 拆出，按函数名定位（行号会漂移） */
 /* ===== 导入规范化：DeepSeek 常见的格式漂移在这里强制纠正 ===== */
-/* 这些是对象名，不是分类标签，不能用 ◆ */
-const DIGEST_OBJ_TITLE = /^(王中王系统|成就系统|称号系统|个人中心|祈愿规则|祈愿福利|好友系统|交易行|流水查询系统|钻石狂潮)$/;
 /* 这些是属性名，不能写成「角色 · 属性」 */
 const DIGEST_ATTR = /^(初始法力值|初始生命值|能量消耗|法力值|攻击力|生命值|护甲|魔抗|攻速|移速)$/;
 /* 原文没有的空标签行 */
@@ -210,11 +208,13 @@ function buildChessItems(items, grpName) {
       /* 无标题续段属于紧挨着的上一个技能，接在它正文后面；
          跑到父条目正文里会排到所有技能之前，顺序就乱了 */
       const ks = ensureKids(parent);
+      /* 无标题说明是独立段落：和上一条正文之间空一行，
+         否则会被读成上一个技能/属性的一部分（如「战术 · 掠夺」后面接「目前香香…」） */
       if (ks.length) {
         const lastK = ks[ks.length - 1];
-        lastK.d = [String(lastK.d || '').trim(), kd].filter(Boolean).join('\n');
+        lastK.d = [String(lastK.d || '').trim(), kd].filter(Boolean).join('\n\n');
       } else {
-        parent.d = [String(parent.d || '').trim(), kd].filter(Boolean).join('\n');
+        parent.d = [String(parent.d || '').trim(), kd].filter(Boolean).join('\n\n');
       }
     }
     if (src) mergeSrc(parent, { src });

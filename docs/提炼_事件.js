@@ -129,7 +129,13 @@ window.addEventListener('message', async e => {
   }
   if (d.type !== 'wxq-auto') return;
   try {
-    back({ ok: true, data: await autoNotice(d.id) });
+    if (d.id) {
+      back({ ok: true, data: await autoNotice(d.id) });
+    } else {
+      /* 不带编号：自动取最新一篇（本地双击出图页时走这条） */
+      const r = await autoLatest();
+      back({ ok: true, data: r.data, title: r.title, id: r.id });
+    }
   } catch (err) {
     back({ ok: false, error: (err && err.message) || String(err) });
   }

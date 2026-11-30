@@ -76,14 +76,16 @@ function regBase() {
   try { return JSON.parse(localStorage.getItem(REG_KEY) || '{}'); } catch (_) { return {}; }
 }
 
-/* 存基准：默认取最近 3 篇更新公告，也可以用 ids=编号1,编号2 指定 */
+/* 存基准：默认取最近 3 篇更新公告，也可以用 ids=编号1,编号2 指定。
+   每次都整体替换，不跟旧基准合并——旧代码存的基准会让自查报假差异，
+   留着会把真正的问题盖住 */
 async function regMake(ids, n) {
   let list = ids && ids.length ? ids.map(id => ({ id, title: '' })) : [];
   if (!list.length) {
     const all = await loadNewsList(12);
     list = all.filter(it => /更新/.test(it.title)).slice(0, n || 3);
   }
-  const base = regBase();
+  const base = {};
   const done = [];
   for (const it of list) {
     setStatus('正在存基准：' + it.id + '…');

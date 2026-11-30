@@ -327,6 +327,35 @@
   #auditBox .auditItem { cursor: pointer; padding: 1px 0; }
   #auditBox .auditItem:hover { color: #d8a94e; text-decoration: underline; }
   .itemRow.auditHit, .grpHead.auditHit { outline: 2px solid #d8a94e; outline-offset: 2px; border-radius: 8px; }
+  /* 「定位本页」跳过去以后闪一下，方便在长列表里认出跳到哪了 */
+  .jumpHit { outline: 2px solid #4d8bff; outline-offset: 2px; border-radius: 8px; }
+
+  /* ---- 升级 / 撤销的小窗 ---- */
+  .dlgMask {
+    position: fixed; inset: 0; z-index: 60;
+    background: rgba(8, 10, 14, .55);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .dlgMask[hidden] { display: none; }
+  .dlgBox {
+    width: 340px; max-width: calc(100vw - 40px);
+    background: var(--panel2); border: 1px solid #3a4152; border-radius: 12px;
+    padding: 16px 16px 12px; box-shadow: 0 18px 44px rgba(0,0,0,.55);
+  }
+  .dlgTitle { font-size: 13.5px; font-weight: 700; color: var(--text); margin-bottom: 10px; }
+  .dlgBody { font-size: 12.5px; line-height: 1.75; color: #b6bdcc; }
+  .dlgBody div { word-break: break-word; }
+  .dlgFoot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+  .dlgBtn {
+    padding: 7px 14px; font-family: inherit; font-size: 12.5px; font-weight: 600;
+    color: var(--text); background: #2b3142; border: 1px solid #3a4152;
+    border-radius: 8px; cursor: pointer;
+  }
+  .dlgBtn:hover { border-color: #4d8bff; color: #cfe0ff; }
+  .dlgBtn.primary { color: #fff; background: #a83a3a; border-color: #a83a3a; }
+  .dlgBtn.primary:hover { filter: brightness(1.12); color: #fff; }
+  .lexRemember { margin-top: 8px; padding: 6px 10px; font-size: 11px; }
+  .lexRemember:disabled { opacity: .55; cursor: default; }
 
   /* ---- 状态条：平时一行，点开改封面 ---- */
   #statusWrap { padding: 10px 18px; border-bottom: 1px solid var(--line); flex: none; }
@@ -512,6 +541,8 @@
   }
   #pager button:disabled { opacity: .28; cursor: default; }
   #pager span { font-size: 12px; color: var(--sub); min-width: 52px; text-align: center; }
+  /* 定位本页：按当前预览页把左侧编辑区滚到对应条目 */
+  #pager #pgJump { width: auto; padding: 0 11px; border-radius: 14px; font-size: 12px; font-weight: 600; }
 </style>
 </head>
 <body>
@@ -525,6 +556,8 @@
         <button id="btnDel" class="headBtn" type="button" title="在说明框里选中一段文字，点这里标删；再点一次取消">标删</button>
         <button id="btnNew" class="headBtn" type="button" title="在说明框里选中一段文字，点这里标增；再点一次取消">标增</button>
         <button id="btnBracket" class="headBtn" type="button" title="在说明框里选中一段文字，点这里包成英文方括号 [ ]；再点一次取消">标括号</button>
+        <button id="btnUpgrade" class="headBtn" type="button" title="在正文框里选中几行，点这里把第一行升级成一张新卡片，其余行变成它的正文">升级</button>
+        <button id="btnUndoUpgrade" class="headBtn" type="button" hidden title="撤销上一次升级，并把文字放回原来的卡片">撤销升级</button>
         <button id="btnSort" class="headBtn" type="button">排序视图</button>
         <button id="btnSplit" class="headBtn" type="button" title="关：局内 / 局外各出一篇；开：每个分组单独出图，可用分组上的「并入」把几组并成一套">分套</button>
         <button id="btnMerge" class="headBtn" type="button" title="开：局内 + 局外合成一册（一张封面、页码连续、章节序号一路往下排）；关：局内 / 局外各出一篇">合并</button>
@@ -618,6 +651,7 @@
     <button id="pgPrev" type="button">‹</button>
     <span id="pgInfo">1 / 1</span>
     <button id="pgNext" type="button">›</button>
+    <button id="pgJump" type="button" title="把左侧编辑区滚到这一页对应的内容">定位本页</button>
   </div>
 </div>
 
@@ -627,15 +661,27 @@
   <div id="srcPanelBody"></div>
 </aside>
 
-<script src="特殊库.js"></script>
-<script src="出图_基础.js?v=20261105a"></script>
+<!-- 撤销升级：先描述这次要还原什么，确认后才动数据 -->
+<div id="upgradeDlg" class="dlgMask" hidden>
+  <div class="dlgBox">
+    <div id="upgradeDlgTitle" class="dlgTitle">撤销上一次升级</div>
+    <div id="upgradeDlgBody" class="dlgBody"></div>
+    <div class="dlgFoot">
+      <button id="upgradeDlgOk" class="dlgBtn primary" type="button">确认撤销</button>
+      <button id="upgradeDlgCancel" class="dlgBtn" type="button">取消</button>
+    </div>
+  </div>
+</div>
+
+<script src="特殊库.js?v=20261130b"></script>
+<script src="出图_基础.js?v=20261130y"></script>
 <script src="出图_立绘.js?v=20261106a"></script>
-<script src="出图_状态.js?v=20261118a"></script>
-<script src="出图_排版.js?v=20261113a"></script>
-<script src="出图_分页.js?v=20261118b"></script>
-<script src="出图_交互.js?v=20261118a"></script>
-<script src="出图_导入.js?v=20261105a"></script>
+<script src="出图_状态.js?v=20261128a"></script>
+<script src="出图_排版.js?v=20261130a"></script>
+<script src="出图_分页.js?v=20261130b"></script>
+<script src="出图_交互.js?v=20261130a"></script>
+<script src="出图_导入.js?v=20261130a"></script>
 <script src="出图_数值表.js?v=20261104k"></script>
-<script src="出图_导入导出.js?v=20261127a"></script>
+<script src="出图_导入导出.js?v=20261201a"></script>
 </body>
 </html>

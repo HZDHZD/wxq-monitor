@@ -7,7 +7,8 @@ let auditTasks = [];
 function auditStructure(secs) {
   const out = [];
   secs.forEach((s, si) => {
-    if (si > 0 && !String(s.name || '').trim()) out.push({ si, msg: `第${si + 1}章没有章节名` });
+    /* 后面章节是原文照抄，导语/无标题段本来就可以有，不当结构问题报 */
+    if (si !== 0) return;
     (s.groups || []).forEach((g, gi) => {
       if (!String(g.name || '').trim()) {
         out.push({ si, gi, msg: `第${si + 1}章「${s.name || '未命名'}」第${gi + 1}组没有组名` });
@@ -42,22 +43,30 @@ function renderAudit(secs, audit) {
   ((audit && audit.own) || []).forEach(x => auditTasks.push(typeof x === 'string'
     ? { msg: '归属 · ' + x }
     : Object.assign({}, x, { msg: '归属 · ' + x.msg })));
-  /* 名字不在名单里：新棋手/新英雄/新天赋容易被当正文拆散，提醒补名单 */
+  /* 名单里没有：新棋手/新英雄/新天赋容易被当正文拆散，提醒补名单 */
   ((audit && audit.unknown) || []).forEach(x => auditTasks.push(typeof x === 'string'
     ? { msg: '名单里没有 · ' + x }
     : Object.assign({}, x, { msg: '名单里没有 · ' + x.msg })));
+  /* 第一章压缩后最容易整段丢的开头；多行对照排成两段式的只提醒看一眼 */
+  ((audit && audit.content) || []).forEach(x => auditTasks.push(typeof x === 'string'
+    ? { msg: '开头可能丢了 · ' + x }
+    : Object.assign({}, x, { msg: '开头可能丢了 · ' + x.msg })));
+  ((audit && audit.look) || []).forEach(x => auditTasks.push(typeof x === 'string'
+    ? { msg: '请看一眼 · ' + x }
+    : Object.assign({}, x, { msg: '请看一眼 · ' + x.msg })));
   auditStructure(secs).forEach(x => auditTasks.push(x));
   const miss = missingPortraits();
   if (miss.length) auditTasks.push({ msg: '缺立绘 · ' + miss.join('、') });
   /* 质检块默认收起：只在标题栏留一个按钮，点开才占位 */
   const btn = document.getElementById('btnAudit');
+  const hasAudit = !!(audit && audit.text);
   if (btn) {
     btn.hidden = false;
-    btn.classList.toggle('ok', !auditTasks.length);
-    btn.textContent = auditTasks.length ? `质检 ${auditTasks.length}` : '质检通过';
+    btn.classList.toggle('ok', hasAudit && !auditTasks.length);
+    btn.textContent = auditTasks.length ? `质检 ${auditTasks.length}` : (hasAudit ? '质检通过' : '质检');
   }
-  head.classList.toggle('ok', !auditTasks.length);
-  head.textContent = auditTasks.length ? '质检项（点条目跳到对应位置）' : '质检通过';
+  head.classList.toggle('ok', hasAudit && !auditTasks.length);
+  head.textContent = auditTasks.length ? '质检项（点条目跳到对应位置）' : (hasAudit ? '质检通过' : '未核对原文');
   box.innerHTML = (note ? `<div class="auditNote">${esc(note)}</div>` : '')
     + auditTasks.map((x, i) => `<div class="auditItem" data-k="${i}">${esc(x.msg)}</div>`).join('');
   setAuditOpen(false);
@@ -179,7 +188,10 @@ document.getElementById('btnImport1').addEventListener('click', () => importInto
 function missingPortraits() {
   const out = new Set();
   (state.sections || []).forEach(sec => (sec.groups || []).forEach(grp => {
-    if (!/棋手/.test(grp.name || '')) return;
+    /* 棋手花名册的判定同出图排版：分组名，或 12.1 这种「棋手」写在章节名的写法 */
+    const chessScope = /棋手/.test(grp.name || '')
+      || (/棋手/.test(sec.name || '') && !/英雄/.test(grp.name || ''));
+    if (!chessScope) return;
     (grp.items || []).forEach(it => {
       const n = heroName(it.t);
       if (n && !PORTRAITS[n]) out.add(n);
@@ -313,10 +325,11 @@ async function saveSpecialLex(dir) {
   try { await dir.getFileHandle('公告提炼.html'); } catch (_) { return 0; }
 
   let list = Array.isArray(window.LEX_SPECIAL) ? window.LEX_SPECIAL.slice() : [];
+  let srcText = '';
   try {
     const fh = await dir.getFileHandle('特殊库.js');
-    const text = await (await fh.getFile()).text();
-    const m = text.match(/window\.LEX_SPECIAL\s*=\s*(\[[\s\S]*?\])\s*;/);
+    srcText = await (await fh.getFile()).text();
+    const m = srcText.match(/window\.LEX_SPECIAL\s*=\s*(\[[\s\S]*?\])\s*;/);
     if (m) {
       const fromFile = JSON.parse(m[1]);
       if (Array.isArray(fromFile)) list = fromFile;
@@ -334,12 +347,20 @@ async function saveSpecialLex(dir) {
   });
   if (!added) return 0;
 
-  const text = '/* ==== 特殊库：官方名单外的专有名词（模块 / 玩法 / 系统名） ====\n'
-    + '   出图页「新增条目 / 新增分组 / 新增技能」时填的标题会自动追加到这里；\n'
-    + '   公告提炼解析时，整行命中这里就按标题处理。\n'
-    + '   「棋手:名字」是公告里自动收录的新棋手（素材没有也能认）。\n'
-    + '   想删掉某个词，直接删数组里的那一行即可。 */\n'
-    + 'window.LEX_SPECIAL = ' + JSON.stringify(list, null, 2) + ';\n';
+  /* 只替换数组本身，文件里其它内容（specialKey / specialUsable 这些工具）原样保留；
+     文件还不存在时才用最小模板兜底 */
+  const arrSrc = 'window.LEX_SPECIAL = ' + JSON.stringify(list, null, 2) + ';';
+  let text;
+  if (/window\.LEX_SPECIAL\s*=\s*\[[\s\S]*?\]\s*;/.test(srcText)) {
+    text = srcText.replace(/window\.LEX_SPECIAL\s*=\s*\[[\s\S]*?\]\s*;/, arrSrc);
+  } else {
+    text = '/* ==== 特殊库：官方名单外的专有名词（模块 / 玩法 / 系统名） ====\n'
+      + '   出图页「新增条目 / 新增分组 / 新增技能」时填的标题会自动追加到这里；\n'
+      + '   公告提炼解析时，整行命中这里就按标题处理。\n'
+      + '   「棋手:名字」是公告里自动收录的新棋手（素材没有也能认）。\n'
+      + '   想删掉某个词，直接删数组里的那一行即可。 */\n'
+      + arrSrc + '\n';
+  }
   const fh = await dir.getFileHandle('特殊库.js', { create: true });
   const w = await fh.createWritable();
   await w.write(text);
@@ -495,9 +516,8 @@ fillMonths();
 setDateUI();
 setServerUI();
 elFoot.value = state.foot;
-setImportState('已载入示例');
+setImportState('正在抓取最新一篇…');
 buildEditor();
-render();
 
 /* =======================  自动填充  ======================= */
 /* 解析规则只放在「公告提炼」里：出图页藏一个看不见的提炼页让它干活，
@@ -602,6 +622,24 @@ async function localFillFromUrl() {
   }
 }
 
+/* 本地双击打开：不问编号，直接让藏着的提炼页取最新一篇再回传（不走示例兜底） */
+async function autoFillLatestLocal() {
+  const tip = document.getElementById('importTip1');
+  tip.className = '';
+  tip.textContent = '正在找最新一篇更新公告…';
+  setImportState('正在抓取最新一篇…');
+  try {
+    const got = await noticeFromFrame('');
+    if (!got.data || !got.data.sections.length) throw new Error('这篇公告没有解析到内容');
+    applyWholeData(got.data, got.title);
+  } catch (e) {
+    tip.className = 'err';
+    tip.textContent = '自动填充失败：' + (e.message || e) + '（点上方「抓取并填充」可重试，或粘贴公告链接）';
+    setImportState('自动填充失败');
+    openImportFold();
+  }
+}
+
 /* 最近几篇公告的下拉：问藏着的提炼页要一份列表（双击本地也能用，走 postMessage） */
 const RECENT_KEY = 'wxq-recent-v1';
 function loadRecentList() {
@@ -669,10 +707,7 @@ function loadRecentList() {
   }
 
   if (location.protocol === 'file:') {
-    const tip = document.getElementById('importTip1');
-    tip.className = '';
-    tip.textContent = '双击打开时不能自动读公告：把公告链接粘到上面那行，点「抓取并填充」。';
-    setImportState('粘贴链接自动填充');
+    autoFillLatestLocal();
     return;
   }
   /* 线上带 ?newsid= 打开时直接填这一篇；没带就自动抓最新一篇。

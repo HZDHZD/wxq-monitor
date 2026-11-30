@@ -136,11 +136,14 @@ function newsIdFrom(input) {
   return null;
 }
 
-function loadNews(id) {
+/* 接口偶发返回裸 JSON（没有 var searchObj= 外壳），script 标签会当代码执行并报语法错；
+   这时取不到正文，换一个随机参数重试一次基本就能拿到正常 JSONP */
+function loadNews(id, attempt) {
+  const tryNo = attempt || 0;
   return new Promise((resolve, reject) => {
     window.searchObj = null;
     const sc = document.createElement('script');
-    sc.src = API + '?p0=389&source=web_pc&id=' + encodeURIComponent(id) + '&_=' + Date.now();
+    sc.src = API + '?p0=389&source=web_pc&id=' + encodeURIComponent(id) + '&_=' + Date.now() + Math.floor(Math.random() * 1000);
     let done = false;
     const timer = setTimeout(() => finish(new Error('请求超时，请检查网络后重试')), 15000);
     function finish(err, val) {
@@ -148,12 +151,16 @@ function loadNews(id) {
       done = true;
       clearTimeout(timer);
       sc.remove();
+      if (err && tryNo < 2) {
+        setTimeout(() => { loadNews(id, tryNo + 1).then(resolve, reject); }, 700 + Math.random() * 300);
+        return;
+      }
       err ? reject(err) : resolve(val);
     }
     sc.onload = () => {
       const o = window.searchObj;
       if (o && o.msg && o.msg.sContent) finish(null, o.msg);
-      else finish(new Error('接口未返回正文，可能公告已下架'));
+      else finish(new Error('接口未返回正文（可能公告已下架，或接口繁忙，请重试）'));
     };
     sc.onerror = () => finish(new Error('网络请求失败，可展开下方手动粘贴'));
     document.head.appendChild(sc);
@@ -221,7 +228,9 @@ function md5(str) {
 
 function loadNewsList(limit, attempt) {
   /* 这个列表接口偶发断流（JSONP script 直接 onerror 或超时），失败就重试两次，
-     否则出图页的「最近公告」下拉会只剩「最近…」 */
+     否则出图页的「最近公告」下拉会只剩「最近…」
+     另外它会间歇性返回裸 JSON（无 var userobj= 外壳），script 执行会报语法错，
+     实测连续 3 次都可能是裸 JSON，所以放宽到 6 次、每次换随机参数 */
   const tryNo = attempt || 0;
   return new Promise((resolve, reject) => {
     const ts = String(Math.round(Date.now() / 1000));
@@ -242,9 +251,12 @@ function loadNewsList(limit, attempt) {
       done = true;
       clearTimeout(timer);
       sc.remove();
-      if (err && tryNo < 2) {
-        /* 重试间隔要跨过一秒：time 参与签名，同一秒内重试会和上次拿到同一份坏缓存 */
-        setTimeout(() => { loadNewsList(limit, tryNo + 1).then(resolve, reject); }, 1200 * (tryNo + 1));
+      if (err && tryNo < 9) {
+        /* 每次换随机参数；裸 JSON 会成串出现（实测连续 8~10 次、持续约 10 秒），
+           所以重试要逐步拉长间隔，跨过这段窗口再回落 */
+        /* 单次间隔封顶 2 秒：10 次重试总耗时约 14 秒，要留在出图页 25 秒的等待窗口内 */
+        const wait = Math.min(2000, Math.round(600 * Math.pow(1.35, tryNo))) + Math.round(Math.random() * 300);
+        setTimeout(() => { loadNewsList(limit, tryNo + 1).then(resolve, reject); }, wait);
         return;
       }
       err ? reject(err) : resolve(val);
@@ -258,7 +270,7 @@ function loadNewsList(limit, attempt) {
           time: it.sIdxTime || ''
         })).filter(it => it.id));
       } else {
-        finish(new Error('公告列表接口返回异常'));
+        finish(new Error('公告列表接口返回异常（接口偶发返回非 JSONP 数据，请重试）'));
       }
     };
     sc.onerror = () => finish(new Error('公告列表请求失败'));

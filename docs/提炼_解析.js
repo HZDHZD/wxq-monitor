@@ -46,7 +46,9 @@ const STRUCT_LABEL_RE = /^(调整|觉醒|改动|修改)[前后](?:[：:]|$)/;
    它们和「调整前/调整后」一样属于上一条的正文，不能另起一张卡，
    否则马可波罗的卡牌效果和技能调整会被拆成两张（技能调整变卡名） */
 const SUB_SECTION_RE = /^(技能|卡牌效果|天赋|基础技能|被动技能|主动技能|技能效果|专属|秘技)(调整|强化|效果调整)$/;
-const SHORT_RE = /^(?:[\u4e00-\u9fa5]{1,14}|[\u4e00-\u9fa5A-Za-z0-9·\-\s]{2,14})$/;
+/* 牌名末尾可以带「+」表示强化版（红笺锦鲤符+）：认不出这一行是名字，
+   它就会被当成上一段正文并进别的条目，收技能时连标题一起丢 */
+const SHORT_RE = /^(?:[\u4e00-\u9fa5]{1,14}|[\u4e00-\u9fa5A-Za-z0-9·\-\s+＋]{2,14})$/;
 /* 允许带冒号的短名，如「技能突破：亚瑟」，否则会被误并入说明 */
 const NAME_LINE_RE = /^[\u4e00-\u9fa5A-Za-z0-9·\-\s：:]{2,16}$/;
 /* 天赋名的前缀：这类名字本身用冒号连接，保留官方冒号，不改间隔号 */
@@ -63,7 +65,24 @@ const NEW_ITEM_LINE_RE = /^([^：:，。；]{2,12})[：:]\S/;
    档位词（初始法力值 / 被动技能 / 10级）、动作句（删除 / 优化…）、
    三级标签（…调整）和带【】／括号的行都不算名字 */
 const ACTION_HEAD_RE = /^(修复|优化|调整|新增|删除|移除|修正|修改|解决|改善|更换|替换|更新|补充|完善|统一|提高|降低|增加|减少|缩短|延长|上调|下调|开启|关闭)/;
-const ITEM_NAME_CH_RE = /^[\u4e00-\u9fa5A-Za-z0-9·\-\s]+$/;
+const ITEM_NAME_CH_RE = /^[\u4e00-\u9fa5A-Za-z0-9·\-\s+＋]+$/;
+/* 「名字（备注）」形态：括号里是对名字的补充说明（S2 的天赋写成「逆天改命（沈梦溪）」），
+   不能因为带括号就判成正文。只认整行 = 2~12 字名字 +（1~10 字备注），
+   名字部分照旧排除动作词/结构标签/档位词；「（新增）/（删除）」这类标记词
+   另有专门处理，不在这里抢 */
+const PAREN_NOTE_RE = /^([\u4e00-\u9fa5·]{2,12})[（(]([^（）()]{1,10})[)）]$/;
+const PAREN_MARK_RE = /^(新增|删除|移除|修改)$/;
+function parenNoteName(t) {
+  const s = String(t || '').trim();
+  if (!s || s.length > 22) return '';
+  const m = s.match(PAREN_NOTE_RE);
+  if (!m) return '';
+  const base = m[1];
+  if (PAREN_MARK_RE.test(m[2].trim())) return '';
+  if (NOT_NAME_RE.test(s) || ACTION_HEAD_RE.test(base) || TIER_LABEL_RE.test(base)) return '';
+  if (SUB_RE.test(base) || SUB_SECTION_RE.test(base)) return '';
+  return s;
+}
 function looksLikeItemName(t) {
   if (!t || t.length > 14) return false;
   /* 「技能突破：亚瑟」这类天赋名本身带冒号，按官方写法当条目名 */

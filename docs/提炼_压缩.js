@@ -895,14 +895,38 @@ function composeDesc(prefixLines, before, after, opts) {
     rows.forEach((r, i) => {
       if (!r.same || r.keep) { if (firstCh < 0) firstCh = i; lastCh = i; }
     });
-    const kept = rows.filter((r, i) => !r.same || r.keep || (i > firstCh && i < lastCh));
+    let kept = rows.filter((r, i) => !r.same || r.keep || (i > firstCh && i < lastCh));
     if (kept.length) {
+      /* 首个变化句自己不是完整的一句（以数值、括号，或以「期间 / 随后 / 此时」
+         这类承接词开头）时，被删掉的未变分句就是它的主语/上文：
+         「…期间受到伤害降低75%，随后…」不能只剩后半截，
+         「…100双攻，20%体型提升」不能丢掉「指定1名英雄…」。
+         从段首到第一个变化句整段保留，用每行原文的分隔符接回去 */
+      const firstChanged = firstCh >= 0 ? rows[firstCh] : null;
+      /* 压缩结果可能以不可见标记（BIG 区间）开头，判断首字前先去掉 */
+      const startTxt = firstChanged ? String(firstChanged.txt).replace(/^[\uE000-\uE004]+/, '') : '';
+      const VERB_START_RE = /^(?:降低|提高|提升|增加|减少|移除|删除|获得|造成|恢复|回复|使|令|对|为|将|额外|此|该|其|这|那)/;
+      const DEP_START_RE = /^(?:[0-9]|[\[（(【]|期间|随后|之后|此时|其中|该|其|这|那)/;
+      let leadHandled = false;
+      if (kept[0] !== rows[0] && firstChanged && firstCh > 0
+        && (VERB_START_RE.test(startTxt) || DEP_START_RE.test(startTxt))) {
+        const leadRows = rows.slice(0, firstCh).filter(r => r.txt);
+        if (leadRows.length) {
+          const lead = leadRows.map((r, k) =>
+            r.txt + (k < leadRows.length - 1
+              ? (/[。！？；，,、：:]$/.test(r.txt) ? '' : (r.sep || '，'))
+              : (/[。！？；，,、：:]$/.test(r.txt) ? '' : (r.sep || '')))).join('');
+          kept = rows.filter((r, i) => i >= firstCh && (!r.same || r.keep || i <= lastCh));
+          kept[0].txt = lead + kept[0].txt;
+          leadHandled = true;
+        }
+      }
       /* 前面未变的半句被删掉后，紧随其后的「并/且/同时」会变成没有主语的残句
          （马超「被动：并提升5点…」）。但下面要把前文补回来时，这个连词正是
          连接前后两句所必需的，先记下来，补前文时再放回去
          （「…恢复自身100+75%物理攻击力的生命值，并提升5点物理攻击力 → 10点物理攻击力」） */
       let leadConj = '';
-      if (kept[0] !== rows[0]) {
+      if (!leadHandled && kept[0] !== rows[0]) {
         const cm = kept[0].txt.match(/^(?:并|且|同时|还|以及|和|及|再)[，,]?/);
         if (cm) {
           leadConj = cm[0].replace(/[，,]$/, '');
@@ -914,8 +938,8 @@ function composeDesc(prefixLines, before, after, opts) {
          上下文并回来；以「此英雄」「该单位」这类指代开头的句子同样需要前文，
          否则读者不知道「此」指的是谁（好聚好散「指定移除一名英雄，获得能量。
          此英雄0/1/2/3觉醒进度时…」） */
-      if (kept[0] !== rows[0] &&
-          /^(?:降低|提高|提升|增加|减少|移除|删除|获得|造成|恢复|回复|使|令|对|为|将|额外|此|该|其|这|那)/.test(kept[0].txt)) {
+      if (!leadHandled && kept[0] !== rows[0]
+        && VERB_START_RE.test(String(kept[0].txt).replace(/^[\uE000-\uE004]+/, ''))) {
         const leadIdx = rows.indexOf(kept[0]);
         const leadRows = rows.slice(0, leadIdx).map(r => r.txt).filter(Boolean);
         if (leadRows.length) {
@@ -1041,6 +1065,46 @@ function composeLabeled(prefixLines, before, after) {
   return (pfx ? pfx + (/[：:]$/.test(pfx) ? '\n' : '：\n') : '') + rows.join('\n');
 }
 
+/* 调整前/调整后各是一串「对象：内容」的清单、两边对象能对上（规则/档位清单）：
+   逐行按对象配对压缩，行数不等时多出来的一侧单独标删除/新增。
+   不这么做时，整段会被当成一句话做字符级对齐，
+   出现「独断·二」重复、新旧行混写（12.1 帝临·独断） */
+function composeLinePairs(prefixLines, before, after) {
+  if (!before.length || !after.length || before.length + after.length < 3) return '';
+  const parse = s => {
+    const m = /^([^，,。；：:]{1,12})[：:]\s*(.+)$/.exec(String(s).trim());
+    return m ? { label: m[1].trim(), body: m[2].trim() } : null;
+  };
+  const bs = before.map(parse), as = after.map(parse);
+  if (bs.some(x => !x) || as.some(x => !x)) return '';
+  const bLab = bs.map(x => x.label), aLab = as.map(x => x.label);
+  if (new Set(bLab).size !== bLab.length || new Set(aLab).size !== aLab.length) return '';
+  /* 「觉醒前 / 觉醒后」这类是版本块标签，不是清单里的对象名，
+     仍交给 composeLabeled / composeDesc 的原有处理 */
+  if (bLab.concat(aLab).some(l => LABEL_SKIP_RE.test(l))) return '';
+  const shared = bLab.filter(l => aLab.indexOf(l) >= 0).length;
+  /* 至少两行对得上，且占较少一侧的六成以上：只撞上一行多半是巧合 */
+  if (shared < 2 || shared < Math.min(bLab.length, aLab.length) * 0.6) return '';
+  const bMap = new Map(bs.map(x => [x.label, x.body]));
+  const aMap = new Map(as.map(x => [x.label, x.body]));
+  const rows = [];
+  aLab.forEach(l => {
+    if (bMap.has(l)) {
+      const c = compressPair(bMap.get(l), aMap.get(l));
+      const end = (/[。！？]$/.test(c) ? '' : (/[。！？]$/.test(aMap.get(l)) ? aMap.get(l).slice(-1) : ''));
+      rows.push(l + '：' + c + end);
+    } else rows.push(l + '：【新增】' + aMap.get(l) + '（新增）【/新增】');
+  });
+  bLab.forEach(l => {
+    if (!aMap.has(l)) rows.push(l + '：【删】' + bMap.get(l) + '（删除）【/删】');
+  });
+  if (!rows.length) return '';
+  const pfx = prefixLines.map(s => String(s).trim()).filter(Boolean)
+    .reduce((all, s, i, arr) => !i ? s : all + (/[。！？；;：:，,、]\s*$/.test(arr[i - 1]) ? '' : '；') + s, '')
+    .replace(/[；;。\s]+$/, '');
+  return (pfx ? pfx + (/[：:]$/.test(pfx) ? '\n' : '：\n') : '') + rows.join('\n');
+}
+
 /* 第一章长句是否就地标箭头（勾选＝精简；取消＝整句两端全写）。
    两种写法都在「调整前/调整后」原文基础上生成，随时可切 */
 let inlineMode = true;
@@ -1140,7 +1204,7 @@ function inlineDiff(bb, aa) {
     a1.del += gap.eq + a2.del;
     a1.ins += gap.eq + a2.ins;
     blocks.splice(k, 2);
-    k -= 2;
+    k = Math.max(0, k - 2);
   }
   /* LCS 把两处数值变化对到一个共用汉字的两侧（冰心领域「场上品阶总数×0.35 →
      场上5阶英雄数量×2」被切成「品 → 5阶」+「总数×0.35 → 英雄数量×2」）：
@@ -1150,11 +1214,15 @@ function inlineDiff(bb, aa) {
     const a1 = blocks[k - 1], gap = blocks[k], a2 = blocks[k + 1];
     if (a1.del === undefined || a2.del === undefined || gap.eq === undefined) continue;
     if (!/^[\u4e00-\u9fa5]{1,2}$/.test(gap.eq)) continue;
+    /* 两侧变化都是「旧数字 → 新数字」、各自完整收尾时，中间那 1-2 个汉字只是前一个数
+       的量词（「25%物理+25%」），不是碰巧重合：拆成两个就地箭头，
+       不把「物理」卷进箭头里重复写两遍 */
+    if (/[0-9%％]$/.test(a1.del) && /[0-9%％]$/.test(a1.ins)) continue;
     if (!/[0-9]/.test(a1.del + a1.ins) || !/[0-9]/.test(a2.del + a2.ins)) continue;
     a1.del += gap.eq + a2.del;
     a1.ins += gap.eq + a2.ins;
     blocks.splice(k, 2);
-    k -= 2;
+    k = Math.max(0, k - 2);
   }
   const chs = blocks.filter(x => x.del !== undefined);
   if (!chs.length || chs.length > 3) return '';
@@ -1540,8 +1608,11 @@ function bwSeg(x, y) {
     const [l, r] = bwMarkNums(x2 && y2 ? x2 : x, x2 && y2 ? y2 : y);
     return '[' + l + ' → ' + r + ']';
   }
-  if (x) return '【删】' + x + '（删除）【/删】';
-  if (y) return '【新增】' + y + '（新增）【/新增】';
+  /* 只增删一个标点时（御法斗篷「受到法术伤害，再增加…」→「…伤害再增加…」），
+     把它画成删除线/新增色只会多出「，（删除）」这种噪音，直接省掉 */
+  const PUNCT_ONLY = /^[\s，,。．.；;：:、！？!?（）()【】\[\]「」『』《》〈〉~～\-—－+＋\/／]*$/;
+  if (x) return PUNCT_ONLY.test(x) ? '' : '【删】' + x + '（删除）【/删】';
+  if (y) return PUNCT_ONLY.test(y) ? '' : '【新增】' + y + '（新增）【/新增】';
   return '';
 }
 
@@ -1615,8 +1686,16 @@ function bwRenderPair(bs, as) {
     }
     changes++;
     changedChars += c.oldT.length + c.newT.length;
-    if (c.type === 'del') { out += '【删】' + c.oldT + '（删除）【/删】'; continue; }
-    if (c.type === 'add') { out += '【新增】' + c.newT + '（新增）【/新增】'; continue; }
+    /* 只增删标点（御法斗篷「…法术伤害，再增加…」→「…伤害再增加…」）时，
+       画成删除线/新增色只会留下「，（删除）」噪音，直接省掉 */
+    if (c.type === 'del') {
+      if (!/[\u4e00-\u9fa5A-Za-z0-9]/.test(c.oldT)) continue;
+      out += '【删】' + c.oldT + '（删除）【/删】'; continue;
+    }
+    if (c.type === 'add') {
+      if (!/[\u4e00-\u9fa5A-Za-z0-9]/.test(c.newT)) continue;
+      out += '【新增】' + c.newT + '（新增）【/新增】'; continue;
+    }
     out += bwRenderBlock(c.oldT, c.newT);
   }
   /* 纯标点的增删（句末「。」）不是把词拆开，不能据此判定碎片 */

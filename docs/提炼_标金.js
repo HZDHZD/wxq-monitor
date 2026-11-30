@@ -88,6 +88,29 @@ function buildDescRaw(lines, verbatim) {
     return body ? body + (/[。！？]$/.test(body) ? '' : '。') : '';
   };
 
+  /* 一张卡里有多个对照块时，块首的档位/模式名要单独占一行，否则上一块的
+     新文和这一块的旧文会连成一段（苍「10级：狼魂普攻…」、炮击模式）；
+     同一组里逐句对齐又各自退回两段式时，整组重建成一次「旧文 / ↓ 调整后 ↓ / 新文」，
+     不能把旧文夹在两个 ↓ 中间（腰缠万贯） */
+  const fallbackCount = s => (String(s).match(/↓\s*调整后\s*↓/g) || []).length;
+  const escRe = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const rebuildGroup = (before, after, added, notes) => {
+    /* dLayout 只给整段收尾补一个句号：多行时每行自己先补好，否则除最后一行外
+       都会丢掉句末标点（腰缠万贯的四句旧文） */
+    const para = list => list.map(stripAdjust).filter(Boolean)
+      .map(s => /[。！？；]$/.test(s) ? s : s + '。').join('\n');
+    const b = para(before), a = para(after);
+    if (!b || !a) return '';
+    return joinDescNotes(withNewGroup(dLayout(b, a), added), notes);
+  };
+  const headOwnLine = (text, label) => {
+    const lab = String(label || '').replace(/[；;。\s]+$/, '').replace(/[：:]\s*$/, '');
+    if (!lab || lab.length > 24 || /[。！？\n]/.test(lab)) return text;
+    const m = new RegExp('^' + escRe(lab) + '[：:]').exec(text);
+    if (!m || text[m[0].length] === '\n') return text;
+    return lab + '：\n' + text.slice(m[0].length);
+  };
+
   /* 同一段里有多档（如「基础技能 … 10级 …」）：每档单独一行 */
   if (preIdx.length > 1) {
     const cuts = [0];
@@ -112,7 +135,7 @@ function buildDescRaw(lines, verbatim) {
         const head = seg.slice(0, bi).map(s => s.replace(/[；;。\s]+$/, '')).filter(Boolean)
           .join('；').replace(/[：:]$/, '');
         const body = seg.slice(bi).map(s => stripAdjust(s.replace(/[；;。]\s*$/, ''))).filter(Boolean).join('；');
-        if (body) segs.push(head ? head + '：' + body + '。' : body + '。');
+        if (body) segs.push({ text: head ? head + '：' + body + '。' : body + '。', label: '' });
         continue;
       }
       const sb = seg.slice(bi, ai), sp = splitDescNote(seg.slice(ai));
@@ -124,15 +147,29 @@ function buildDescRaw(lines, verbatim) {
           seg.slice(0, bi),
           sb.map(stripAdjust).filter(Boolean),
           ng.body.map(stripAdjust).filter(Boolean)
+        ) || composeLinePairs(
+          seg.slice(0, bi),
+          sb.map(stripAdjust).filter(Boolean),
+          ng.body.map(stripAdjust).filter(Boolean)
         ) || composeDesc(
           seg.slice(0, bi),
           sb.map(stripAdjust).filter(Boolean),
           ng.body.map(stripAdjust).filter(Boolean),
           { sentenceLines }
         ));
-      segs.push(joinDescNotes(withNewGroup(main, ng.added), sp.notes));
+      let text = joinDescNotes(withNewGroup(main, ng.added), sp.notes);
+      /* 这一档自己就退回了两段式（两句各退一次）：整档重建成一次对照 */
+      if (fallbackCount(text) >= 2) text = rebuildGroup(sb, ng.body, ng.added, sp.notes) || text;
+      segs.push({
+        text,
+        label: seg.slice(0, bi).map(s => String(s).trim()).filter(Boolean).join('；'),
+      });
     }
-    if (segs.length) return segs.join('\n');
+    if (segs.length) {
+      /* 整卡有多个对照块时才把块首标签另起一行；单块卡保持原样 */
+      const multi = segs.reduce((n, x) => n + fallbackCount(x.text), 0) >= 2;
+      return segs.map(x => multi ? headOwnLine(x.text, x.label) : x.text).join(multi ? '\n\n' : '\n');
+    }
   }
 
   if (!preIdx.length) return plain();
@@ -145,8 +182,13 @@ function buildDescRaw(lines, verbatim) {
   const main = verbatim
     ? arrowVerbatim(lines.slice(0, bi), sb, ng.body)
     : (composeLabeled(lines.slice(0, bi), sb.map(stripAdjust).filter(Boolean), ng.body.map(stripAdjust).filter(Boolean)) ||
+      composeLinePairs(lines.slice(0, bi), sb.map(stripAdjust).filter(Boolean), ng.body.map(stripAdjust).filter(Boolean)) ||
       composeDesc(lines.slice(0, bi), sb.map(stripAdjust).filter(Boolean), ng.body.map(stripAdjust).filter(Boolean), { sentenceLines }));
-  return joinDescNotes(withNewGroup(main, ng.added), sp.notes);
+  let out = joinDescNotes(withNewGroup(main, ng.added), sp.notes);
+  /* 同一组里逐句对齐后冒出两个以上的 ↓：旧文夹在中间读不出哪句是新版，
+     整组重建成一次「旧文 / ↓ 调整后 ↓ / 新文」 */
+  if (fallbackCount(out) >= 2) out = rebuildGroup(sb, ng.body, ng.added, sp.notes) || out;
+  return out;
 }
 
 /* 调整后内容后面还挂着一条独立说明（盘古「优化了1500层神力效果的描述…」）：
@@ -193,12 +235,15 @@ function splitNumberedRules(s) {
   const re = /(^|[；;。：:\n])\s*([0-9]{1,2})[.、．](?![0-9])\s*/g;
   if ((String(s).match(re) || []).length < 2) return s;
   /* 编号前的标点是上一条的句末标点，换行时原样保留；
-     原文逐条列举用「；」收尾的，拆行后每条都要带着分号，否则读起来像被截断 */
+     原文逐条列举用「；」收尾的，拆行后每条都要带着分号，否则读起来像被截断。
+     编号前原本有空行的（一张卡里多组对照之间的块边界）保留一个空行，
+     不能和编号一起去掉，否则上一组的新文和下一组的旧文会连成一段 */
+  const br = m => (m.match(/\n/g) || []).length >= 2 ? '\n\n' : '\n';
   return String(s).replace(re, (m, sep) => {
-    if (sep === '\n') return '\n';
-    if (/[；;。]/.test(sep)) return sep + '\n';
+    if (sep === '\n') return br(m);
+    if (/[；;。]/.test(sep)) return sep + br(m);
     /* 冒号后原本就换行的（「内容迭代：」+ 编号列表）保持换行，不能把编号列表粘回标题行 */
-    return sep + (/\n/.test(m) ? '\n' : '');
+    return sep + (/\n/.test(m) ? br(m) : '');
   });
 }
 
@@ -798,7 +843,12 @@ function buildDesc(lines, verbatim) {
        （光棱塔会把前半句也吞进新增区间） */
     if (out.indexOf('【新增】') < 0) out = markLiteralNew(out);
   }
-  return markChangedVals(out, lines);
+  const marked = markChangedVals(out, lines);
+  /* 分隔行统一整行金色：整段重写路径会二次标金，箭头自带的【改】在清理时被洗掉；
+     这里按整行兜底，不管走哪条压缩路径，箭头都不会掉色 */
+  return marked.split('\n').map(ln =>
+    /^\s*↓\s*调整后\s*↓\s*$/.test(ln) ? '【改】' + ln.trim() + '【/改】' : ln
+  ).join('\n');
 }
 
 /* 三级标签：整行加粗，且以「调整 / 更新 / 修复 / 说明」结尾 */

@@ -53,9 +53,13 @@ function isNewTitle(t) {
   return /^\s*(?:新增[：:]|【新增】)/.test(String(t || ''));
 }
 
-/* 从条目标题取棋手名（「庄小鱼 · 梦幻引擎」→「庄小鱼」） */
+/* 从条目标题取棋手名（「庄小鱼 · 梦幻引擎」→「庄小鱼」）。
+   「新增棋手太乙 / 新增英雄-XX」先剥掉新增身份前缀，再按分隔符取本名，
+   否则补了立绘也查不到图 */
 function heroName(title) {
-  return stripItemPrefix(String(title || '').split(/[·・|｜\-—–\s]/)[0]).trim();
+  const core = stripItemPrefix(String(title || ''))
+    .replace(/^(?:新增|新)?(?:棋手|英雄)[-－—:：\s]*/, '');
+  return core.split(/[·・|｜\-—–\s]/)[0].trim();
 }
 
 /* 命中头像库才返回 */
@@ -143,6 +147,17 @@ function paintFlow(ctx, cfg, scale, oy, T) {
   /* 条目文字右边界固定落在画面宽度 T.itRight 处（与内容无关），右侧全部留白 */
   const itR     = m * T.itR * s;
   const itGap   = m * T.itGap * s;
+  /* 无标题说明紧跟在有标题条目后面时，多留一行空白，
+     否则会被读成上一条（如「战术·掠夺」）的正文 */
+  const rowTitle = r => {
+    const c = r && r.cells && r.cells[0];
+    const it = (c && c.c && c.c.it) || {};
+    return String(it.t || '').trim();
+  };
+  const rowGap = (rows, i) => {
+    if (i >= rows.length - 1) return 0;
+    return itGap + ((!rowTitle(rows[i + 1]) && rowTitle(rows[i])) ? itLh : 0);
+  };
   const itIndent= (!T.card && T.itBullet) ? m * 0.028 * s : 0;
   const footS   = m * T.footS * s;
   /* 内容页底部一行：标语 + 互动引导，字号固定不随正文放大，居中；署名在卡片右下方橙色区 */
@@ -227,7 +242,10 @@ function paintFlow(ctx, cfg, scale, oy, T) {
   /* 棋手 → 技能子条目：技能名单独一行加粗，说明另起一行。
      一个棋手可以挂多个技能，逐个往下排，父卡整体不拆页 */
   const kidsOf = (it) => (Array.isArray(it && it.kids) ? it.kids : [])
-    .map(k => ({ t: String((k && k.t) || '').trim(), d: String((k && k.d) || '').trim() }))
+    .map(k => ({
+      t: String((k && k.t) || '').trim(), d: String((k && k.d) || '').trim(),
+      cutEnd: !!(k && k.blkCutEnd), cutStart: !!(k && k.blkCutStart)
+    }))
     .filter(k => k.t || k.d);
   const kidS = itS * 0.92;
   const kidLineH = itLh;
@@ -251,7 +269,7 @@ function paintFlow(ctx, cfg, scale, oy, T) {
     let h = 0;
     if (label) h += kidLineH;
     if (kdl.length) h += (label ? kidTagGap : 0) + kdl.length * itLh;
-    return { kt: label, kd: body, kdl, dInd: 0, h };
+    return { kt: label, kd: body, kdl, dInd: 0, h, cutEnd: !!k.cutEnd, cutStart: !!k.cutStart };
   };
   const measureKids = (it, w) => kidsOf(it).map(k => measureKid(k, w));
   const kidsBlockH = (kms) => kms.reduce((a, km, i) => a + km.h + (i < kms.length - 1 ? kidGapY : 0), 0);
@@ -268,7 +286,7 @@ function paintFlow(ctx, cfg, scale, oy, T) {
     }
     if (km.kdl.length) {
       setFont(ctx, itS, 400);
-      yy = drawDescLines(ctx, km.kdl, km.kd, x + km.dInd, yy, itLh, T.itDesc, T.itNew, T.itVal, T.itValBg, T.itDel);
+      yy = drawDescLines(ctx, km.kdl, km.kd, x + km.dInd, yy, itLh, T.itDesc, T.itNew, T.itVal, T.itValBg, T.itDel, km.cutEnd, km.cutStart);
     }
     return yy;
   };
@@ -414,8 +432,12 @@ function paintFlow(ctx, cfg, scale, oy, T) {
         blocks.push({ type: 'grp', text: grp.name, lines: gl, h: barH(grpH, grpLh, gl.length) });
       }
 
-      /* 立绘只属于棋手：英雄调整等同名条目（如「镜」）不能复用棋手立绘 */
-      const grpUseImg = useImg && /棋手/.test(grp.name || '');
+      /* 立绘只属于棋手：英雄调整等同名条目（如「镜」）不能复用棋手立绘。
+         12.1 起棋手名是二级标题、「棋手调整」升到章节名，分组名可能为空，
+         所以章节名含棋手时同样画立绘 */
+      const chessScope = /棋手/.test(grp.name || '')
+        || (/棋手/.test(sec.name || '') && !/英雄/.test(grp.name || ''));
+      const grpUseImg = useImg && chessScope;
       /* 按原文顺序排：「闹闹」这类三级标签与紧跟其后的技能条目合成同一张立绘卡 */
       const units = [];
       for (let k = 0; k < its.length; k++) {
@@ -514,7 +536,7 @@ function paintFlow(ctx, cfg, scale, oy, T) {
       }
     }
     else if (b.type === 'grp') { contentH += grpGapT + (b.h || grpH) + grpGapB; }
-    else { b.rows.forEach((r, i) => { contentH += r.h + (i < b.rows.length - 1 ? itGap : 0); }); }
+    else { b.rows.forEach((r, i) => { contentH += r.h + rowGap(b.rows, i); }); }
     prev = b.type;
   });
   contentH += tipRes + bodyPad;
@@ -621,6 +643,18 @@ function paintFlow(ctx, cfg, scale, oy, T) {
   }
   ctx.textAlign = 'left';
 
+  /* 这一条被切开、内容接到下一页：在卡片右下角写一句，
+     提醒读者不是到这里就结束了（下一页标题另有「（续）」） */
+  const drawCutHint = (x, y, w, h) => {
+    setFont(ctx, itS * 0.78, 600);
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'bottom';
+    ctx.fillStyle = T.footColor;
+    ctx.fillText('接下页 ↓', x + w - itPad, y + h - itPad * 0.28);
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+  };
+
   /* --- 立绘卡：左侧完整 16:9 立绘（不裁切，名字压图）+ 右侧技能说明 --- */
   const drawImgCard = (c, x, y, w, h, pw) => {
     const mt = imgMetrics(c.it, w, pw);
@@ -692,7 +726,7 @@ function paintFlow(ctx, cfg, scale, oy, T) {
     }
     if (dl.length) {
       setFont(ctx, itS, 400);
-      yy = drawDescLines(ctx, dl, splitAwaken(c.it.d), tx, yy, itLh, T.itDesc, T.itNew, T.itVal, T.itValBg, T.itDel);
+      yy = drawDescLines(ctx, dl, splitAwaken(c.it.d), tx, yy, itLh, T.itDesc, T.itNew, T.itVal, T.itValBg, T.itDel, c.it.blkCutEnd, c.it.blkCutStart);
     }
     if (mt.kms.length) {
       if (sl.length || dl.length) yy += mt.kgap;
@@ -700,6 +734,7 @@ function paintFlow(ctx, cfg, scale, oy, T) {
       yy = drawKids(mt.kms, tx, yy);
     }
     drawPics(c.it, tx, yy, mt.twx);
+    if (c.it.splitHead) drawCutHint(x, y, w, h);
   };
 
   /* --- 正文 --- */
@@ -831,15 +866,16 @@ function paintFlow(ctx, cfg, scale, oy, T) {
           setFont(ctx, itS, 400);
           const dt = splitAwaken(c.it.d);
           const hadText = !!String(c.it.t || '').trim() || !!dt;
-          if (dt) yy = drawDescLines(ctx, wrapText(ctx, dt, twx), dt, tx, yy, itLh, T.itDesc, T.itNew, T.itVal, T.itValBg, T.itDel);
+          if (dt) yy = drawDescLines(ctx, wrapText(ctx, dt, twx), dt, tx, yy, itLh, T.itDesc, T.itNew, T.itVal, T.itValBg, T.itDel, c.it.blkCutEnd, c.it.blkCutStart);
           const kms = measureKids(c.it, twx);
           if (kms.length) {
             if (hadText) yy += Math.round(kidGapY * 1.2);
             drawKids(kms, tx, yy);
           }
           drawPics(c.it, tx, yy, twx);
+          if (c.it.splitHead) drawCutHint(x, y, cwid, r.h);
         });
-        y += r.h + (i < b.rows.length - 1 ? itGap : 0);
+        y += r.h + rowGap(b.rows, i);
       });
     }
     prev = b.type;

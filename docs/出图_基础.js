@@ -1,4 +1,4 @@
-/* 本文件由 出图.html 拆出，按函数名定位（行号会漂移） */
+﻿﻿﻿﻿﻿﻿﻿﻿﻿/* 本文件由 出图.html 拆出，按函数名定位（行号会漂移） */
 /* 线上版本由 同步到线上.bat 从本地复制到仓库 docs 并推送 */
 /* =======================  基础工具  ======================= */
 const FONT = '"PingFang SC","Microsoft YaHei","Hiragino Sans GB","Source Han Sans SC",sans-serif';
@@ -511,9 +511,96 @@ function lineRanges(s, lines) {
   return out;
 }
 
+/* 多块卡的分隔：块与块之间用空行分开，每块左侧画一个「上 / 左 / 下」三条边的
+   浅灰细框（右侧不封口），读起来像分节，不像重点标注；
+   上下边只拉到块首那一行的实际宽度（自适应） */
+/* cutEnd / cutStart：这一块被分页从中间切开，切边不画横线（只留左竖），
+   避免「半块」看起来像一个完整块 */
+function blockDecor(ctx, lines, x, y, lh, fs, cutEnd, cutStart, src, rgs) {
+  /* 框只包「调整前 → 调整后」这一对：按原文逻辑行定位，旧文上面一行是框外
+     （档位名 / 说明），新文下面一行也在框外（新增说明等）。
+     一个箭头一个框，单对照的卡也画，不再依赖空行分块 */
+  const segs = [];
+  let pos = 0;
+  String(src || '').split('\n').forEach(t => { segs.push({ t, a: pos, b: pos + t.length }); pos += t.length + 1; });
+  const isArrow = t => /^↓\s*调整后\s*↓$/.test(String(t || '').trim());
+  const lineAt = ch => {
+    for (let i = 0; i < rgs.length; i++) {
+      const [a, b] = rgs[i];
+      if (a >= 0 && ch >= a && ch < b) return i;
+    }
+    for (let i = 0; i < rgs.length; i++) if (rgs[i][0] >= ch) return i;
+    return -1;
+  };
+  const frames = [];
+  /* 一个块里只有一个「↓ 调整后 ↓」时，框要包住整块（旧文可能有多行，
+     新文也可能有多行）；仍跳过块首的档位/说明标签和块尾的新增说明 */
+  const isPureLabel = t => {
+    const s = String(t || '').trim();
+    return s.length <= 16 && /[：:]$/.test(s) && !/[。！？；，,、]/.test(s);
+  };
+  const isTailNote = t => /^(新增|优化|修复|说明|注[：:]|补充|调整了)/.test(String(t || '').trim());
+  const arrowAt = [];
+  segs.forEach((sg, i) => { if (isArrow(sg.t)) arrowAt.push(i); });
+  arrowAt.forEach(i => {
+    const oldSeg = segs[i - 1], newSeg = segs[i + 1];
+    if (!oldSeg || !newSeg || !oldSeg.t.trim() || !newSeg.t.trim()) return;
+    let a = i - 1, b = i + 1;
+    let bs = i, be = i;
+    while (bs > 0 && segs[bs - 1].t.trim()) bs--;
+    while (be < segs.length - 1 && segs[be + 1].t.trim()) be++;
+    if (arrowAt.filter(x => x >= bs && x <= be).length === 1) {
+      a = bs; b = be;
+      while (a < b && isPureLabel(segs[a].t)) a++;
+      while (b > a && (isPureLabel(segs[b].t) || isTailNote(segs[b].t))) b--;
+    }
+    const ra = lineAt(segs[a].a), rb = lineAt(segs[b].b - 1);
+    if (ra >= 0 && rb >= ra) frames.push([ra, rb]);
+  });
+  if (!frames.length) return;
+  const left = x - fs * 0.34;
+  const r = fs * 0.30;
+  ctx.save();
+  ctx.strokeStyle = 'rgba(31,78,121,0.55)';
+  ctx.lineWidth = Math.max(3, fs * 0.09);
+  frames.forEach(([a, b], fi) => {
+    /* 上下边只拉到框内首行（旧文第一行）的宽度，不横贯整块；
+       再设三个字的上限，首行是长句时也不会被拉成整行。
+       中文冒号的字宽带一大段右侧留白，按字宽量会越过去，改用墨迹右边界 */
+    const mt = ctx.measureText(lines[a]);
+    const ink = (isFinite(mt.actualBoundingBoxRight) && mt.actualBoundingBoxRight > 0)
+      ? mt.actualBoundingBoxRight : mt.width;
+    const right = x + Math.min(ink + fs * 0.10, fs * 3);
+    /* 上下留白对称：字形只占行高的一部分，行顶到字顶、字底到行底要各留一段。
+       上边抬到 0.19lh、下边收到 0.81lh，两边视觉间距一致，也不会贴住上一行的档位名 */
+    const y0 = y + a * lh - lh * 0.19;
+    const y1 = y + b * lh + lh * 0.81;
+    /* 续页开头即使是被切块的剩余句，也不会有箭头/框；这里出现的框都是完整的一对，
+       所以上边照画。只有本页末尾被切开的最后一对，才不封下边 */
+    const top = true;
+    const bottom = !(cutEnd && fi === frames.length - 1);
+    ctx.beginPath();
+    if (top) {
+      ctx.moveTo(right, y0);
+      ctx.lineTo(left + r, y0);
+      ctx.quadraticCurveTo(left, y0, left, y0 + r);
+      ctx.lineTo(left, y1 - (bottom ? r : 0));
+    } else {
+      ctx.moveTo(left, y0);
+      ctx.lineTo(left, y1 - (bottom ? r : 0));
+    }
+    if (bottom) {
+      ctx.quadraticCurveTo(left, y1, left + r, y1);
+      ctx.lineTo(right, y1);
+    }
+    ctx.stroke();
+  });
+  ctx.restore();
+}
+
 /* 说明文字按「新增」/【改】数值标记绘制，换行结果与 wrapText 完全一致。
    数值标记可再垫一层底色（valBg），先铺背景再写字，避免遮住相邻文字 */
-function drawDescLines(ctx, lines, text, x, y, lh, base, hi, val, valBg, del) {
+function drawDescLines(ctx, lines, text, x, y, lh, base, hi, val, valBg, del, cutEnd, cutStart) {
   const pr = descPrepared(text);
   const src = pr.plain;
   const spans = newSpans(src, pr.spans);
@@ -530,6 +617,7 @@ function drawDescLines(ctx, lines, text, x, y, lh, base, hi, val, valBg, del) {
   const rgs = lineRanges(src, lines);
   const fsz = /(\d+(?:\.\d+)?)px/.exec(ctx.font);
   const fs = fsz ? parseFloat(fsz[1]) : Math.round(lh * 0.65);
+  blockDecor(ctx, lines, x, y, lh, fs, cutEnd, cutStart, src, rgs);
   lines.forEach((l, n) => {
     const rg = rgs[n];
     const mark = rg[0] >= 0 && (spans.length || vals.length || dels.length);

@@ -17,23 +17,27 @@ function isCoreName(name) {
 }
 
 function allInnerSections(sections) {
-  if (!sections.length) return false;
-  /* 原文没有章节标题时，解析结果只是一个空名章节，分组名就是「棋手调整」
-     「英雄调整」这类标题：退回用分组名判断是否整篇局内 */
-  const names = [];
-  sections.forEach(s => {
+  return !!sections.length && innerSectionsEnd(sections) === sections.length;
+}
+
+/* 局内章节只可能是开头连续的一段：12.1 把「棋手调整 / 天赋调整 / 英雄调整 /
+   装备调整 / 效果牌调整」都写成一级标题，后面才是「系统内容更新 / 问题修复」。
+   合并只收前面这段局内章节，后面的局外章节原样留在后面，不能被一起吞掉 */
+function innerSectionsEnd(sections) {
+  let end = 0;
+  for (let i = 0; i < sections.length; i++) {
+    const s = sections[i];
     const sn = stripSecNo(s.name);
-    if (sn && !PLACEHOLDER_SEC_RE.test(sn)) names.push(sn);
-    else (s.groups || []).forEach(g => {
-      const gn = stripSecNo(g.name);
-      if (gn) names.push(gn);
-    });
-  });
-  if (!names.length) return false;
-  if (names.some(n => isCoreName(n) || OUTER_SEC_RE.test(n))) return false;
-  /* 纯上新公告（章节名全是「…更新」，没有调整语义，如 18891845）：不自动套核心章节 */
-  if (names.every(n => /更新$/.test(n))) return false;
-  return names.every(n => INNER_SEC_RE.test(n));
+    /* 原文没有章节标题（占位/空名章节）：退回看分组名，全是局内才继续 */
+    if (!sn || PLACEHOLDER_SEC_RE.test(sn)) {
+      const gs = (s.groups || []).map(g => stripSecNo(g.name)).filter(Boolean);
+      if (gs.length && gs.every(n => INNER_SEC_RE.test(n) && !OUTER_SEC_RE.test(n) && !isCoreName(n))) { end++; continue; }
+      break;
+    }
+    if (isCoreName(sn) || OUTER_SEC_RE.test(sn) || !INNER_SEC_RE.test(sn)) break;
+    end++;
+  }
+  return end;
 }
 
 /* 补一个「一、核心玩法更新」总章节，原章节降为分组，原分组降为三级标签 */
@@ -52,12 +56,23 @@ function mergeAsCore(sections) {
     const g = { name: secName, items: [] };
     sec.groups.forEach(grp => {
       const nm = clean(grp.name);
-      const list = grp.items.slice();
+      let list = grp.items.slice();
       if (nm && nm !== clean(sec.name)) {
-        /* 分组名一律作为三级标签，正文另起一条：
-           即使下面只有一段说明（安琪拉、6级天赋领取逻辑调整），也不能并成标题卡，
-           否则它和闹闹/弈星会差一级 */
-        list.unshift({ t: nm, d: '', sub: true });
+        /* 只有一个条目的「名字」分组（12.1 的伽罗 / 御法斗篷 / 神明垂佑）：
+           名字就是这张卡的标题，和「干将莫邪 · 法力值」保持同一种卡；
+           只做成三级标签会让下面的条目挂到上一位英雄（伽罗的攻击距离跑到李信名下） */
+        const named = list.filter(it => !it.sub);
+        const isLabel = /(调整|优化|说明|规则|逻辑|方式)$/.test(nm) || /[·・]/.test(nm);
+        if (!isLabel && named.length === 1 && list.length === 1 && !named[0].sub
+          && !(Array.isArray(named[0].kids) && named[0].kids.length)) {
+          const it = named[0];
+          list = [Object.assign({}, it, { t: it.t ? nm + ' · ' + it.t : nm })];
+        } else {
+          /* 分组名一律作为三级标签，正文另起一条：
+             即使下面只有一段说明（安琪拉、6级天赋领取逻辑调整），也不能并成标题卡，
+             否则它和闹闹/弈星会差一级 */
+          list.unshift({ t: nm, d: '', sub: true });
+        }
       }
       list.forEach(it => g.items.push(it));
     });
@@ -83,9 +98,11 @@ function renameFirstChapter(sections) {
   return out;
 }
 
-/* 合并 / 不合并两条路的最终章节 */
+/* 合并 / 不合并两条路的最终章节：只把开头连续的局内章节并成「核心玩法更新」 */
 function finalSections(sections, merge) {
-  return merge ? mergeAsCore(sections) : renameFirstChapter(sections);
+  if (!merge) return renameFirstChapter(sections);
+  const end = innerSectionsEnd(sections) || sections.length;
+  return mergeAsCore(sections.slice(0, end)).concat(sections.slice(end));
 }
 
 /* 原文解析结果保留一份，切换合并开关时重新渲染 */
@@ -99,11 +116,23 @@ function prepareAndRender(sections, meta) {
   const canMerge = sections.length > 0 && !sections.some(s => isCoreName(s.name));
   bar.hidden = !canMerge;
   if (canMerge) {
-    const auto = allInnerSections(sections);
+    /* 只合并开头连续的局内章节；后面接的局外章节（系统内容更新 / 问题修复）不算在合并范围内 */
+    const end = innerSectionsEnd(sections);
+    const prefix = sections.slice(0, end);
+    const names = prefix.map(s => stripSecNo(s.name)).filter(Boolean);
+    /* 纯上新公告（章节名全是「…更新」，没有调整语义，如 18891845）：不自动套核心章节 */
+    const inner = !!prefix.length && !(names.length && names.every(n => /更新$/.test(n)));
+    /* 只要有章节是「原文照抄」，就不自动合并：合并后这些章节的正文不会压缩、不会标金，
+       层级和内容会对不上（S2 新章节名不在词表时最容易出现）。手动勾选仍然允许。
+       只看会被合并的局内前缀：后面局外章节本来就该照抄 */
+    const hasRaw = prefix.some(s => s.raw);
+    const auto = inner && !hasRaw;
     $('#mergeCore').checked = auto;
     $('#scopeHint').textContent = auto
       ? '原文没有总章节，已自动合并；取消勾选则按原文拆章'
-      : '未识别为纯局内公告；勾选可强制合并';
+      : (inner && hasRaw)
+        ? '有章节正文是原文照抄（未压缩），已取消自动合并；勾选合并后这些章节内容仍是原文'
+        : '未识别为纯局内公告；勾选可强制合并';
   }
   render(finalSections(sections, canMerge && $('#mergeCore').checked), meta);
 }
@@ -257,6 +286,11 @@ const SHOP_NOTICE_RE = /(皮肤|商城|点券|折扣|售卖|限时|礼包|上架
    再用对应那份名单认人，不能靠名字本身猜 */
 const LORD_NAME_SET = new Set((((typeof window !== 'undefined' && window.LEX) || {}).lords || []).map(lexNorm));
 const HERO_NAME_SET = new Set(Object.keys(((typeof window !== 'undefined' && window.LEX) || {}).heroes || {}).map(lexNorm));
+/* 「新增棋手-太乙」这类标题保留新增身份，但查名单 / 挂技能要用本名：
+   去掉「新增棋手 / 新增英雄」前缀再比对，避免标题带前缀就认不出棋手 */
+function coreName(t) {
+  return String(t || '').trim().replace(/^(?:新增|新)?(?:棋手|英雄)[-－—:：\s]*/, '').trim();
+}
 function skillOwner(t) {
   const hit = lexLookup(t);
   if (hit && hit.kind === 'skill') return hit.owner || '';
@@ -279,11 +313,38 @@ function splitLordSkill(t) {
   const h = lexLookup(m[1].trim());
   return h && h.kind === 'lord' ? { who: m[1].trim(), skill: m[2].trim() } : null;
 }
+/* 小节标签 + 纯名字 + 调整对（11.27「6级专属天赋现改为3选1 / 潮起潮落 / 调整前…」）：
+   这类名字不是独立条目，而是标签下面的行内小节。并回上一条正文，
+   保持「标签在上、名字：正文在下」的原文顺序，避免被提成标题后标签跑到标题下面 */
+function mergeLabeledInline(items) {
+  for (let i = items.length - 1; i >= 1; i--) {
+    const it = items[i], prev = items[i - 1];
+    if (!it || !prev || !it.t || it.sub || !it.d || !prev.d) continue;
+    const t = String(it.t).trim();
+    if (!/^[\u4e00-\u9fa5]{2,8}$/.test(t)) continue;
+    const lines = String(it.d).split('\n');
+    const head = String(lines[0] || '').trim();
+    /* 标签句：短、含「改为/调整为/更新为」、不是完整句子（句末无标点） */
+    if (!/改为|调整为|更新为/.test(head)) continue;
+    if (head.length > 14 || /[。！？；，]/.test(head)) continue;
+    const rest = lines.slice(1).join('\n').trim();
+    if (!rest) continue;
+    const label = head.replace(/[：:]\s*$/, '');
+    prev.d = String(prev.d).replace(/\s+$/, '') + '\n\n' + label + '\n' + t + '：' + rest;
+    if (it.src) prev.src = (prev.src ? prev.src + '\n' : '') + it.src;
+    items.splice(i, 1);
+  }
+}
 function nestChessKids(sections) {
   (sections || []).forEach(sec => (sec.groups || []).forEach(g => {
-    if (!/(棋手|英雄)调整/.test(g.name || '') || !Array.isArray(g.items)) return;
+    if (Array.isArray(g.items)) mergeLabeledInline(g.items);
+    /* 棋手花名册不止「棋手调整」一种写法：官方还写「棋手更新」「新棋手：XX上线」。
+       只放宽棋手侧；英雄组仍只认「英雄调整」——英雄是一人一条、技能写在同一条正文里，
+       放宽「英雄更新」会把还没进名单的新英雄挂到上一位身上（18949781 会误挂 15 条） */
+    const gname = String(g.name || '').trim();
+    const secName = String(sec.name || '').trim();
     /* 棋手和英雄会重名（镜、安琪拉…），按分组名判断是哪一边，再用对应名单认人 */
-    const isHeroGroup = /英雄/.test(g.name || '');
+    const isHeroGroup = /英雄/.test(gname);
     const NAMES = isHeroGroup ? HERO_NAME_SET : LORD_NAME_SET;
     /* 棋手组还要认特殊库里的「棋手:名字」：新版本刚上线、素材里还没有的棋手
        由 learnChessNames 记进特殊库，同一次解析就要能挂技能。
@@ -294,17 +355,52 @@ function nestChessKids(sections) {
       const p = String(name).replace(/[【】]/g, '').split(/[·・]/).map(s => s.trim()).filter(Boolean);
       return p.length > 1 ? p[p.length - 1] : '';
     };
-    const isAnchor = name => NAMES.has(lexNorm(name))
-      || NAMES.has(lexNorm(lastPart(name)))
-      || (!isHeroGroup && (lexLookup(name) || {}).kind === 'lord')
-      /* 英雄组里「前缀·名字」是卡名（叛誓者·牛魔 / 神巫·云中神君）：
-         新赛季卡的名字不一定已进名单，但仍然是一张独立的英雄卡，
-         不能挂到上一位英雄名下 */
-      || (isHeroGroup && !!lastPart(name));
+    /* 「新增棋手-太乙」这类标题：前缀本身就说明这是一名棋手，必须当锚点，
+       否则后面的技能会被挂到上一位棋手名下；查名单一律用 coreName 取本名 */
+    const hasPlayerPrefix = name => /^(?:新增|新)?(?:棋手|英雄)[-－—:：\s]*\S/.test(String(name || '').trim());
+    const isAnchor = name => {
+      const core = coreName(name);
+      return hasPlayerPrefix(name)
+        || NAMES.has(lexNorm(core))
+        || NAMES.has(lexNorm(lastPart(core)))
+        || (!isHeroGroup && (lexLookup(core) || {}).kind === 'lord')
+        /* 英雄组里「前缀·名字」是卡名（叛誓者·牛魔 / 神巫·云中神君）：
+           新赛季卡的名字不一定已进名单，但仍然是一张独立的英雄卡，
+           不能挂到上一位英雄名下 */
+        || (isHeroGroup && !!lastPart(core));
+    };
+    const anchorKey = name => lexNorm(coreName(name));
+    /* 技能候选：短名、不是商店公告、不是分类级标题、不是档位 */
+    const skillish = it => {
+      const t = String(it.t || '').trim();
+      return t && !it.sub && t.length <= 14
+        && !SHOP_NOTICE_RE.test(t)
+        && !/^.{0,6}(调整|更新|修复|说明|优化)$/.test(t)
+        && !/^[0-9]+级/.test(t);
+    };
+    /* 棋手花名册不再只认「棋手调整 / 棋手更新」：
+       标题带「棋手」，组里已经有棋手名、后面又跟着技能，就按花名册处理
+       （「棋手优化」「棋手新增」这类新写法也能收技能）。
+       英雄组仍只认「英雄调整」——英雄是一人一条、技能写在同一条正文里，
+       放宽会把还没进名单的新英雄挂到上一位身上（18949781 会误挂 15 条） */
+    const chessHead = /棋手/.test(gname) || /棋手/.test(secName);
+    const legacyChess = (/棋手/.test(gname) && (/(调整|更新)$/.test(gname) || /^(?:新|新增)棋手/.test(gname)))
+      || (/棋手/.test(secName) && (/(调整|更新)$/.test(secName) || /^(?:新|新增)棋手/.test(secName)));
+    const chessPair = it => {
+      const p = splitLordSkill(String(it.t || ''));
+      return !!p && (isAnchor(p.who) || NAMES.has(lexNorm(p.who)));
+    };
+    const chessEvidence = chessHead && (
+      g.items.some(chessPair)
+      || g.items.some((it, i) => skillish(it) && g.items.slice(0, i).some(p => p.t && isAnchor(p.t)))
+    );
+    const isChessRoster = legacyChess || chessEvidence
+      || g.items.some(it => /^新增棋手/.test(String(it.t || '')));
+    if (!(isChessRoster || /英雄调整/.test(gname)) || !Array.isArray(g.items)) return;
     const lordAt = new Map();
     g.items.forEach(it => {
       if (!it.t) return;
-      if (isAnchor(it.t) && !lordAt.has(lexNorm(it.t))) lordAt.set(lexNorm(it.t), it);
+      if (isAnchor(it.t) && !lordAt.has(anchorKey(it.t))) lordAt.set(anchorKey(it.t), it);
     });
     const out = [];
     let lastLord = null;
@@ -318,7 +414,7 @@ function nestChessKids(sections) {
       if (it.sub || !it.t) { out.push(it); return; }
       if (isAnchor(it.t)) {
         it.kids = it.kids || [];
-        lordAt.set(lexNorm(it.t), it);
+        lordAt.set(anchorKey(it.t), it);
         lastLord = it;
         out.push(it);
         return;
@@ -326,7 +422,12 @@ function nestChessKids(sections) {
       let target = null;
       /* 技能名单只有棋手的，英雄组不做技能名匹配，直接走「上一位英雄」兜底 */
       const owner = isHeroGroup ? '' : skillOwner(it.t);
-      if (owner) target = lordAt.get(lexNorm(owner)) || null;
+      if (owner) {
+        const ownCard = lordAt.get(lexNorm(owner)) || null;
+        /* 名单和位置冲突：技能紧跟在哪张棋手卡后面，就按位置挂给谁
+           （2026-12-01 用户确认「挂嬴律」，名单只作为提示，由自查报出来） */
+        target = (ownCard && lastLord && ownCard !== lastLord) ? lastLord : ownCard;
+      }
       if (!owner && !isHeroGroup) {
         const pair = splitLordSkill(it.t);
         if (pair) {
@@ -375,12 +476,7 @@ function nestChessKids(sections) {
           return;
         }
       }
-      if (!target && lastLord && it.t.length <= 14
-        && !SHOP_NOTICE_RE.test(it.t)
-        /* 只挡「平衡调整」「系统内容更新」这类分类级说法（短名 + 通用动词），
-           具体对象名（某个宝宝的技能、某件装备）不挡，仍挂给上一位棋手 */
-        && !/^.{0,6}(调整|更新|修复|说明|优化)$/.test(it.t)
-        && !/^[0-9]+级/.test(it.t)) target = lastLord;
+      if (!target && lastLord && skillish(it)) target = lastLord;
       if (target) {
         target.kids = target.kids || [];
         pushKid(target, { t: it.t, d: it.d || '', src: it.src || '' });
@@ -435,9 +531,10 @@ function auditNotice(data) {
         if (out.own.length >= 20) return;
         const owner = skillOwner(k.t);
         const name = String(it.t || '').split(/[·・|｜\-—–\s]/)[0].replace(/【.*?】/g, '');
-        const msg = !owner
-          ? `${it.t} → ${k.t}：名单里没有，需人工确认`
-          : (name && !name.includes(owner) ? `${it.t} → ${k.t}：名单归属「${owner}」，可能挂错` : '');
+        /* 只报“名单主人和这张卡对不上”的冲突；
+           现在按位置挂，名单只作提示，所以措辞是“已按位置挂到…请确认”，不再说“挂错” */
+        const msg = owner && name && !name.includes(owner)
+          ? `${it.t} → ${k.t}：名单说属于「${owner}」，已按位置挂到「${name}」，请确认` : '';
         if (msg) out.own.push({ si, gi, ii, msg });
       });
     });
@@ -448,7 +545,7 @@ function auditNotice(data) {
   const seen = new Set();
   const NAME_TAIL_RE = /(调整|更新|修复|说明|优化|新增|开启|关闭)$/;
   data.sections.forEach((sec, si) => sec.groups.forEach((g, gi) => {
-    if (!/棋手|英雄|天赋|技能|装备|效果牌/.test(g.name || '')) return;
+    if (!/棋手|英雄|天赋/.test(g.name || '')) return;
     g.items.forEach((it, ii) => {
       if (out.unknown.length >= 12) return;
       const t = String(it.t || '').trim();
@@ -463,6 +560,82 @@ function auditNotice(data) {
       out.unknown.push({ si, gi, ii, msg: `${t}：可能拆错，或名单里还没有这个名字` });
     });
   }));
+  /* 第一章会压缩，逐句比对全是误报；只核对“开头是不是从整句开始”：
+     压缩允许整句删掉（狼魂不灭只留变动的那句），但不允许从半句中间开始
+     （李信「期间受到伤害降低75%…」、神明垂佑「20%体型提升…」）。
+     另外，第一句很短、又带数字的独立属性行（御法斗篷「法术防御力+20」）
+     整句丢了也要报。多行对照排成两段式的，单独列成「请看一眼」 */
+  out.content = [];
+  out.look = [];
+  const dClean = s => String(s || '').replace(/【\/?(?:改|新增)】/g, '');
+  const norm = s => String(s || '').replace(/[\s\u3000，,。；;：:、！？!?（）()【】\[\]]/g, '');
+  const countSide = s => String(s || '').split('\n')
+    .map(x => x.trim()).filter(Boolean)
+    .filter(x => !/^[^，。；：:]{1,16}[：:]$/.test(x)).length;
+  const auditItem = (it, si, gi, ii, label) => {
+    const src = String(it.src || ''), d = dClean(it.d);
+    if (!src || !d) return;
+    const srcPlain = src.replace(/<[^>]+>/g, '');
+    let flagged = false;
+    /* 开头对不上整句：d 的前几个汉字在原文里只出现在逗号后面 */
+    const open = (d.replace(/^[^\u4e00-\u9fa5]+/, '').match(/^[\u4e00-\u9fa5]{4,}/) || [''])[0].slice(0, 8);
+    if (open) {
+      let p = srcPlain.indexOf(open), found = false, atStart = false;
+      while (p >= 0) {
+        found = true;
+        /* 只吃掉空格/全角空格，换行要保留：条目名单独一行时，正文从行首开始也算整句 */
+        const before = srcPlain.slice(0, p).replace(/[ \t\u3000]+$/, '');
+        if (!before || /[。！？；\n]$/.test(before) || /(?:调整[前后]|新增|删除)[：:]$/.test(before)) {
+          atStart = true; break;
+        }
+        p = srcPlain.indexOf(open, p + 1);
+      }
+      if (found && !atStart) {
+        flagged = true;
+        out.content.push({ si, gi, ii, msg: `${label}：开头可能少了一句（现在从「${open}…」开始）` });
+      }
+    }
+    /* 第一句很短、带数字的独立属性行：整句丢了就报（御法斗篷） */
+    const lines = src.split('\n').map(s => s.trim()).filter(Boolean);
+    const bi = lines.findIndex(l => /^调整前/.test(l));
+    const first = bi >= 0
+      ? lines[bi].replace(/^调整前[：:]\s*/, '')
+      : (lines.find(l => !/^调整后/.test(l) && !/^[^，。；]{0,8}$/.test(l)) || '');
+    const sent1 = String(first).split('。')[0].trim();
+    if (!flagged && sent1 && sent1.replace(/\s/g, '').length <= 12 && /\d/.test(sent1)) {
+      const oldD = d.replace(/\[([^\[\]]*?)\s*→\s*[^\[\]]*\]/g, '$1')
+        .replace(/(\d+(?:\.\d+)?%?)\s*→\s*\d+(?:\.\d+)?%?/g, '$1');
+      if (!norm(oldD).includes(norm(sent1))) {
+        out.content.push({ si, gi, ii, msg: `${label}：开头可能少了「${sent1}」` });
+      }
+    }
+    if (/↓\s*调整后\s*↓/.test(d)) {
+      const seg = d.split(/↓\s*调整后\s*↓/);
+      const nb = countSide(seg[0]), na = countSide(seg[1]);
+      if (nb > 1 || na > 1) {
+        out.look.push({ si, gi, ii,
+          msg: `${label}：多行对照排成两段（旧 ${nb} 行 / 新 ${na} 行），确认顺序` });
+      }
+    }
+  };
+  data.sections.forEach((sec, si) => {
+    if (si !== 0) return;                    /* 后面的章节照抄，已由 text 逐行比对 */
+    sec.groups.forEach((g, gi) => (g.items || []).forEach((it, ii) => {
+      const kids = it.kids || [];
+      if (kids.length) kids.forEach(k => auditItem(k, si, gi, ii, `${it.t} → ${k.t}`));
+      else auditItem(it, si, gi, ii, it.t || '无标题');
+    }));
+  });
+  /* 章节名不在内外词表里：正文是按原文照抄的，不会压缩，但要让用户知道 */
+  data.sections.forEach((sec, si) => {
+    if (!si) return;
+    const nm = clean(sec.name || '');
+    if (!nm || PLACEHOLDER_SEC_RE.test(nm) || isCoreName(nm)
+      || INNER_SEC_RE.test(nm) || OUTER_SEC_RE.test(nm)) return;
+    out.look.push({ si, msg: `章节「${nm}」没认出来，已按原文照抄` });
+  });
+  out.content = out.content.slice(0, 12);
+  out.look = out.look.slice(0, 8);
   return out;
 }
 
@@ -488,9 +661,26 @@ function learnChessNames(sections) {
   };
   (sections || []).forEach(sec => (sec.groups || []).forEach(grp => {
     if (!/棋手/.test(grp.name || '')) return;
+    let seenLord = false;
     (grp.items || []).forEach(it => {
       const t = String(it.t || '').trim();
       if (!t || it.sub) return;
+      /* 「新增棋手太乙」或名单里的棋手先出现过之后，后面那些纯汉字短标题
+         是它的技能（日积月累 / 超级扭蛋机…），不能再当新棋手收录，
+         否则它们会被写成「棋手:技能名」，把技能从棋手名下抢走 */
+      const core = coreName(t);
+      /* 「棋手 · 技能」的棋手名也可能是名单里的（12.1 把棋手名并进了条目名
+         「嬴律 · 最高决策者」）：左半截是已知棋手时同样算已经出现过棋手，
+         后面的技能名才不会被误记成新棋手 */
+      const splitM = /^([\u4e00-\u9fa5]{2,5})\s*[·・]\s*(.+)$/.exec(t);
+      if (/^(?:新增|新)?(?:棋手|英雄)[-－—:：\s]*\S/.test(t)
+        || LORD_NAME_SET.has(lexNorm(core)) || (lexLookup(core) || {}).kind === 'lord'
+        || (splitM && (LORD_NAME_SET.has(lexNorm(splitM[1]))
+          || (lexLookup(splitM[1]) || {}).kind === 'lord'))) {
+        seenLord = true;
+        return;
+      }
+      if (seenLord) return;
       /* 素材里技能名还在、棋手名没了：「新棋手 · 已有技能」会被解析并成一条，
          靠技能的名单归属反推棋手名（太乙 · 全体等级 · 彩色扭蛋） */
       const m = t.match(/^([\u4e00-\u9fa5]{2,5})\s*[·・]\s*(.+)$/);

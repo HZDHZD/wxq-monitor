@@ -172,6 +172,7 @@ function buildEditor() {
               ${(Array.isArray(it.imgs) ? it.imgs : []).map((u, mi) => `<span class="imgThumb" title="第 ${mi + 1} 张配图"><img src="${esc(u)}" alt=""><button class="imgDel" data-act="delImg" data-mi="${mi}" title="删除这张图">✕</button></span>`).join('')}
               <button class="miniAdd imgAdd" data-act="addImg">+ 添加图片</button>
             </div>
+            ${it._upgraded ? `<button class="miniAdd lexRemember" data-act="rememberLex"${it.manual ? ' disabled' : ''}>${it.manual ? '已记住，导出时写入小抄' : '记住这个词（写进小抄）'}</button>` : ''}
           </div>`;
         gbody.appendChild(row);
       });
@@ -498,6 +499,9 @@ elSections.addEventListener('click', e => {
       if (to < 0 || to >= item.kids.length) return;
       [item.kids[ki], item.kids[to]] = [item.kids[to], item.kids[ki]];
     }
+  } else if (act === 'rememberLex' && si >= 0 && gi >= 0 && ii >= 0) {
+    /* 升级出来的标题默认不进小抄；点这里才记（导出写回 特殊库.js 时带走） */
+    state.sections[si].groups[gi].items[ii].manual = true;
   } else return;
 
   buildEditor(); render();
@@ -917,6 +921,213 @@ document.getElementById('pgNext').addEventListener('click', () => {
   if (pageIdx >= pagesCache.length - 1) return;
   showPage(pageIdx + 1);
 });
+
+/* ---------- 定位本页：从预览跳回左侧对应条目 ----------
+   预览按套连成一列，编辑区按章节/分组/条目排，还受局内 / 局外标签和折叠影响，
+   翻到某一页时左边常常对不上。这里按这一页第一条内容回查它在编辑数据里的位置：
+   切标签 → 展开折叠 → 滚过去并闪一下。分页切开的手续页靠 orig 指回原条目 */
+let jumpHintTimer = 0;
+
+function jumpHint(msg) {
+  const el = document.getElementById('stageInfo');
+  if (!el) return;
+  el.textContent = msg;
+  clearTimeout(jumpHintTimer);
+  jumpHintTimer = setTimeout(() => { updateStageInfo(); }, 2000);
+}
+
+function findItemPos(target) {
+  for (let si = 0; si < state.sections.length; si++) {
+    const sec = state.sections[si];
+    for (let gi = 0; gi < (sec.groups || []).length; gi++) {
+      const items = sec.groups[gi].items || [];
+      for (let ii = 0; ii < items.length; ii++) {
+        if (items[ii] === target) return { si, gi, ii };
+      }
+    }
+  }
+  return null;
+}
+
+function jumpToPageContent() {
+  const pg = pagesCache[pageIdx];
+  if (!pg) return;
+  /* 封面没有正文条目，能改的是顶部封面设置 */
+  if (pg.cover) {
+    elCoverBox.hidden = false;
+    elStatusBar.classList.add('on');
+    const wrap = document.getElementById('statusWrap');
+    if (wrap) {
+      wrap.classList.add('jumpHit');
+      setTimeout(() => wrap.classList.remove('jumpHit'), 1800);
+    }
+    jumpHint('封面页：日期 / 服务器 / 字号 / 署名在顶部改');
+    return;
+  }
+  let first = null;
+  (pg.cfg.sections || []).some(sec => (sec.groups || []).some(g => (g.items || []).some(it => {
+    if (String(it.t || '').trim() || String(it.d || '').trim()
+        || (Array.isArray(it.kids) && it.kids.length)) { first = it; return true; }
+    return false;
+  })));
+  if (!first) { jumpHint('这一页没有可编辑的条目'); return; }
+  const pos = findItemPos(first.orig || first);
+  if (!pos) { jumpHint('没找到这一页对应的条目'); return; }
+  const { si, gi, ii } = pos;
+  /* 预览页在第一章＝局内，其余＝局外；标签不对就先切过去 */
+  state.part = si === 0 ? 'in' : 'out';
+  /* 折叠着的话 DOM 里没有这一条，先展开（buildEditor 内部会按新标签筛显示） */
+  folded.delete(state.sections[si]);
+  folded.delete(state.sections[si].groups[gi]);
+  buildEditor();
+  const secBox = elSections.children[si];
+  const gb = secBox && secBox.querySelectorAll(':scope > .secBody > .grpBox')[gi];
+  const row = gb && gb.querySelectorAll(':scope > .grpBody > .itemRow')[ii];
+  if (!row) { jumpHint('没找到这一页对应的条目'); return; }
+  row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  row.classList.add('jumpHit');
+  setTimeout(() => row.classList.remove('jumpHit'), 1800);
+}
+
+const elPgJump = document.getElementById('pgJump');
+if (elPgJump) elPgJump.addEventListener('click', jumpToPageContent);
+
+/* ---------- 升级成条目：正文框里选中几行，第一行当标题 ----------
+   解析没认出来的新格式（新英雄 + 技能全挤在正文里）不用再复制粘贴：
+   选中那几行 → 点「升级」→ 第一行变卡片标题，其余行变成这张卡的正文。
+   「调整前 / 调整后」这一对不许拆，拆了出图的三边框会坏。
+   升级默认不进小抄；新卡上的「记住这个词」点了，导出时才会写进 特殊库.js */
+let upgradeUndo = null;
+
+function syncUndoBtn() {
+  const b = document.getElementById('btnUndoUpgrade');
+  if (!b) return;
+  b.hidden = !upgradeUndo;
+  b.disabled = !upgradeUndo;
+}
+
+/* 选区扩到整行：选区起点所在行的行首 → 选区终点所在行的行尾 */
+function fullLineRange(text, ss, se) {
+  const ls = text.lastIndexOf('\n', Math.max(0, ss - 1)) + 1;
+  let le = text.indexOf('\n', se);
+  if (le < 0) le = text.length;
+  return { ls, le };
+}
+
+function upgradeSelection() {
+  const act = document.activeElement;
+  let t = act && act.matches && act.matches('textarea.id') ? act : null;
+  if (!t || !t.isConnected) t = markTarget && markTarget.isConnected && markTarget.matches('textarea.id') ? markTarget : null;
+  if (!t) { jumpHint('先在正文框里选中要升级的几行'); return; }
+  const ss = t.selectionStart, se = t.selectionEnd;
+  if (se <= ss) { jumpHint('先在正文框里选中要升级的几行'); return; }
+
+  const sec = t.closest('.secBox');
+  const si = sec ? [...elSections.children].indexOf(sec) : -1;
+  const grp = t.closest('.grpBox');
+  const gi = grp ? [...sec.querySelectorAll(':scope > .secBody > .grpBox')].indexOf(grp) : -1;
+  const row = t.closest('.itemRow');
+  const ii = row && grp ? [...grp.querySelectorAll(':scope > .grpBody > .itemRow')].indexOf(row) : -1;
+  if (si < 0 || gi < 0 || ii < 0) return;
+
+  const g = state.sections[si].groups[gi];
+  const item = g.items[ii];
+  const before = String(item.d || '');
+  /* 数据没同步上时不硬改，免得按错的偏移切文字 */
+  if (before !== t.value) return;
+  const { ls, le } = fullLineRange(before, ss, se);
+
+  /* 选区碰到「↓ 调整后 ↓」那一对的任何一行都不许升 */
+  if (pairRanges(before).some(([a, b]) => ls < b && le > a)) {
+    jumpHint('这段里有「调整前 / 调整后」对照，拆开会坏框，先别升这里');
+    return;
+  }
+  const lines = before.slice(ls, le).split(/\r?\n/);
+  const first = lines.findIndex(s => String(s).trim());
+  if (first < 0) { jumpHint('选中的几行都是空的'); return; }
+  const title = lines[first].trim().replace(/^[：:，,。；;\s]+|[：:，,。；;\s]+$/g, '');
+  if (!title) { jumpHint('第一行没有可用的标题'); return; }
+  if (title.length > 40) { jumpHint('第一行太长，像整句；只选中标题那一行再升'); return; }
+  if (/^↓\s*调整后\s*↓$/.test(title) || /^(调整前|调整后|觉醒前|觉醒后|改动前|改动后)([：:]|$)/.test(title)) {
+    jumpHint('「调整前 / 调整后」这类行不能当标题');
+    return;
+  }
+  const body = lines.slice(first + 1).join('\n').replace(/^\n+|\n+$/g, '');
+
+  const rest = (before.slice(0, ls) + before.slice(le))
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/^\n+|\n+$/g, '');
+  const newItem = { t: title, d: body, _upgraded: true };
+  item.d = rest;
+  g.items.splice(ii + 1, 0, newItem);
+  upgradeUndo = { g, item, before, newItem };
+  syncUndoBtn();
+  buildEditor(); render();
+
+  const secBox = elSections.children[si];
+  const gb = secBox && secBox.querySelectorAll(':scope > .secBody > .grpBox')[gi];
+  const nrow = gb && gb.querySelectorAll(':scope > .grpBody > .itemRow')[ii + 1];
+  if (nrow) {
+    nrow.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    nrow.classList.add('jumpHit');
+    setTimeout(() => nrow.classList.remove('jumpHit'), 1800);
+    const ti = nrow.querySelector('.it');
+    if (ti) ti.focus();
+    jumpHint('已升级成卡片：「' + title + '」');
+  } else jumpHint('已升级，往下翻一下就能看到新卡片');
+}
+
+/* 撤销：先弹小窗说清楚要还原什么，确认后才动数据 */
+function openUndoUpgrade() {
+  if (!upgradeUndo) return;
+  const u = upgradeUndo;
+  const dlg = document.getElementById('upgradeDlg');
+  const titleEl = document.getElementById('upgradeDlgTitle');
+  const body = document.getElementById('upgradeDlgBody');
+  const ok = document.getElementById('upgradeDlgOk');
+  const cancel = document.getElementById('upgradeDlgCancel');
+  const n = String(u.newItem.d || '').split('\n').filter(s => s.trim()).length;
+  const backTo = String(u.item.t || '').trim() || '原卡片';
+  titleEl.textContent = '撤销上一次升级';
+  body.innerHTML = '<div>· 删除卡片「' + esc(u.newItem.t) + '」' + (n ? '（正文 ' + n + ' 行）' : '') + '</div>'
+    + '<div>· 这段文字放回「' + esc(backTo) + '」的正文</div>'
+    + '<div>· 位置回到升级前</div>';
+  ok.hidden = false;
+  ok.textContent = '确认撤销';
+  cancel.textContent = '取消';
+  dlg.hidden = false;
+
+  ok.onclick = () => {
+    const idx = u.g.items.indexOf(u.newItem);
+    if (idx >= 0) u.g.items.splice(idx, 1);
+    u.item.d = u.before;
+    upgradeUndo = null;
+    syncUndoBtn();
+    buildEditor(); render();
+    ok.hidden = true;
+    titleEl.textContent = '已撤销';
+    body.innerHTML = '<div>· 已删除卡片「' + esc(u.newItem.t) + '」</div>'
+      + '<div>· 正文已恢复到「' + esc(backTo) + '」</div>'
+      + '<div>· 位置已回到升级前</div>';
+    cancel.textContent = '关闭';
+    const pos = findItemPos(u.item);
+    if (pos) {
+      const sc = elSections.children[pos.si];
+      const gb = sc && sc.querySelectorAll(':scope > .secBody > .grpBox')[pos.gi];
+      const rw = gb && gb.querySelectorAll(':scope > .grpBody > .itemRow')[pos.ii];
+      if (rw) {
+        rw.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        rw.classList.add('jumpHit');
+        setTimeout(() => rw.classList.remove('jumpHit'), 1800);
+      }
+    }
+  };
+  cancel.onclick = () => { dlg.hidden = true; };
+}
+
+document.getElementById('btnUpgrade').addEventListener('click', upgradeSelection);
+document.getElementById('btnUndoUpgrade').addEventListener('click', openUndoUpgrade);
+syncUndoBtn();
 
 /* 批量导入：优先识别 JSON（来自公告提炼），否则按固定格式解析文本 */
 function parseJSONSections(text) {

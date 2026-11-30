@@ -105,7 +105,8 @@ const state = {
   rawText: '',
   /* 原文的网页版 HTML：右侧栏拿它渲染成小窗，排版和原网页一致 */
   rawHtml: '',
-  sections: JSON.parse(JSON.stringify(SAMPLE.sections))
+  /* 打开页面时不再预置示例：等自动抓取最新一篇后再填内容 */
+  sections: []
 };
 
 function syncTitles() {

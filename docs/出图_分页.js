@@ -76,19 +76,55 @@ function buildPageCfg(base, slice, noTitle) {
   return Object.assign({}, base, { sections: sections.filter(s => s.groups.length), noTitle: !!noTitle });
 }
 
-/* 单条内容高于整页时，按句读把描述切成多段，跨页显示 */
+/* 单条内容高于整页时，把描述切成多段跨页显示。
+   先按空行分块（块边界段尾带「\n\n」），块内再按句读切；
+   分页优先在带「\n\n」的段尾下刀，保证一个块不被拆到两页 */
 function splitDescForPaging(text) {
   const s = String(text || '');
   const out = [];
-  let buf = '', depth = 0;
-  for (const ch of s) {
-    if ('（(【「'.includes(ch)) depth++;
-    else if ('）)】」'.includes(ch) && depth) depth--;
-    buf += ch;
-    if (depth === 0 && /[；;。！？!?，,]/.test(ch)) { out.push(buf); buf = ''; }
-  }
-  if (buf) out.push(buf);
+  const blocks = s.split(/\n{2,}/);
+  blocks.forEach((blk, bi) => {
+    const pieces = [];
+    let buf = '', depth = 0;
+    for (const ch of blk) {
+      if ('（(【「'.includes(ch)) depth++;
+      else if ('）)】」'.includes(ch) && depth) depth--;
+      buf += ch;
+      if (depth === 0 && /[；;。！？!?，,]/.test(ch)) { pieces.push(buf); buf = ''; }
+    }
+    if (buf) pieces.push(buf);
+    if (!pieces.length) pieces.push('');
+    /* 块尾补回被 split 吃掉的空行，调用方据此判断是不是块边界 */
+    if (bi < blocks.length - 1) pieces[pieces.length - 1] += '\n\n';
+    out.push(...pieces);
+  });
   return out.length ? out : [s];
+}
+
+/* 正文里「↓ 调整后 ↓」对照对的字符区间：旧文那一行 → 新文那一行（含箭头行）。
+   分页时一对是不可分单位：一对放不下就整对留到下一页，切在对内部会把三边框切成半截 */
+function pairRanges(text) {
+  const lines = String(text || '').split('\n');
+  const offs = [];
+  let pos = 0;
+  lines.forEach(t => { offs.push([pos, pos + t.length]); pos += t.length + 1; });
+  const plain = t => String(t || '').replace(/【改】|【\/改】/g, '').trim();
+  const out = [];
+  for (let i = 1; i < lines.length - 1; i++) {
+    if (!/^↓\s*调整后\s*↓$/.test(plain(lines[i]))) continue;
+    if (!plain(lines[i - 1]) || !plain(lines[i + 1])) continue;
+    out.push([offs[i - 1][0], offs[i + 1][1]]);
+  }
+  return out;
+}
+
+/* 切点（切在 pieces[k] 之前）是否落在某一对内部 */
+function cutInPair(pieces, k) {
+  const prs = pairRanges(pieces.join(''));
+  if (!prs.length) return false;
+  let p = 0;
+  for (let i = 0; i < k; i++) p += pieces[i].length;
+  return prs.some(([a, b]) => p > a && p < b);
 }
 
 /* 二分查找每页能放下的最多单元数；页尾不留孤立的章节/分组标题 */
@@ -112,7 +148,8 @@ function paginate(base, units, scale, painter, ctx, startNo = 0) {
       const mk = (from, to, cont) => Object.assign({}, u, {
         it: Object.assign({}, u.it, {
           tblCont: cont || !!u.it.tblCont,
-          table: { head: tb.head, rows: rows.slice(from, to) }
+          table: { head: tb.head, rows: rows.slice(from, to) },
+          orig: u.it.orig || u.it   /* 只在页面内部用：拆分出来的续表回指原条目，供「定位本页」回查 */
         })
       });
       return [mk(0, k, false), mk(k, rows.length, true)];
@@ -133,49 +170,92 @@ function paginate(base, units, scale, painter, ctx, startNo = 0) {
       const str = String(s || '').trim();
       return /[（(]\s*续\s*[)）]\s*$/.test(str) ? str : str + '（续）';
     };
-    const splitOversize = (baseSlice, u) => {
+    /* 选切点：先试空行（块边界），整块搬到下一页；没有可用的块边界时再按句读切。
+       「↓ 调整后 ↓」这一对（旧文那一行 → 新文那一行）不可拆：对内部默认不切，
+       整对留到下一页；只有整对本身超过一整页（allowInside）才在对内部下刀。
+       minMid 是句读切点的下限，避免把尾巴切得太碎 */
+    const chooseCut = (pieces, fits, minMid, allowInside) => {
+      const outside = k => !cutInPair(pieces, k);
+      /* ① 不拆对的块边界 */
+      for (let k = pieces.length - 1; k >= 1; k--) {
+        if (pieces[k - 1].endsWith('\n\n') && outside(k) && fits(k)) return { k, mid: false };
+      }
+      /* ② 不拆对的句读 */
+      const lo = Math.max(1, minMid || 1);
+      for (let k = pieces.length - 1; k >= lo; k--) {
+        if (pieces[k - 1].endsWith('\n\n')) continue;
+        if (!outside(k)) continue;
+        if (fits(k)) return { k, mid: true };
+      }
+      /* ③ 一整对就超过整页、不切会溢出：只能在对内部下刀 */
+      if (!allowInside) return null;
+      for (let k = pieces.length - 1; k >= 1; k--) {
+        if (pieces[k - 1].endsWith('\n\n') && fits(k)) return { k, mid: false };
+      }
+      for (let k = pieces.length - 1; k >= 1; k--) {
+        if (pieces[k - 1].endsWith('\n\n')) continue;
+        if (fits(k)) return { k, mid: true };
+      }
+      return null;
+    };
+    const splitOversize = (baseSlice, u, allowInside) => {
       const it = u && u.it;
       if (!it || it.table) return null;
       const kids = Array.isArray(it.kids) ? it.kids : [];
       if (kids.length) {
         for (let k = kids.length - 1; k >= 1; k--) {
-          const headIt = Object.assign({}, it, { kids: kids.slice(0, k), splitHead: true });
+          const headIt = Object.assign({}, it, { kids: kids.slice(0, k), splitHead: true, orig: it.orig || it });
           if (!fitSlice(baseSlice.concat([Object.assign({}, u, { it: headIt })]))) continue;
           const tailIt = Object.assign({}, it, {
-            t: contName(it.t), d: '', kids: kids.slice(k), splitTail: true
+            t: contName(it.t), d: '', kids: kids.slice(k), splitTail: true, orig: it.orig || it
           });
           return [Object.assign({}, u, { it: headIt }), Object.assign({}, u, { it: tailIt })];
         }
-        /* 第一个技能自身就超页：拆它的正文，后半段标「（续）」 */
+        /* 第一个技能自身就超页：在它的正文里找「对」之外的切点，填满这一页又不拆对 */
         const first = kids[0];
         const pieces = splitDescForPaging(first.d);
-        for (let k = pieces.length - 1; k >= 1; k--) {
-          const headIt = Object.assign({}, it, {
-            kids: [Object.assign({}, first, { d: pieces.slice(0, k).join('') })],
-            splitHead: true
-          });
-          if (!fitSlice(baseSlice.concat([Object.assign({}, u, { it: headIt })]))) continue;
-          const tailIt = Object.assign({}, it, {
+        /* 把第一个技能切到 d 处，卡片仍标 splitHead */
+        const cutKid = (d, cut) => Object.assign({}, u, {
+          it: Object.assign({}, it, {
+            kids: [Object.assign({}, first, { d, blkCutEnd: !!cut })],
+            splitHead: true,
+            orig: it.orig || it
+          })
+        });
+        const pick = chooseCut(pieces, k => fitSlice(baseSlice.concat([cutKid(pieces.slice(0, k).join(''))])), 1, allowInside);
+        /* 这一页放不下一整个技能、里面又是不能拆的对：整张卡搬到下一页
+           （返回 null，分页会把整条挪走），不在页脚把三边框切成半截 */
+        if (!pick) return null;
+        const headD = pieces.slice(0, pick.k).join('');
+        const cut = cutInPair(pieces, pick.k);
+        return [cutKid(pick.mid ? headD : headD.replace(/\n+$/, ''), cut), Object.assign({}, u, {
+          it: Object.assign({}, it, {
             t: contName(it.t), d: '',
-            kids: [Object.assign({}, first, { t: contName(first.t), d: pieces.slice(k).join('') })]
-              .concat(kids.slice(1)),
-            splitTail: true
-          });
-          return [Object.assign({}, u, { it: headIt }), Object.assign({}, u, { it: tailIt })];
-        }
-        return null;
+            kids: [Object.assign({}, first, {
+              t: contName(first.t), d: pieces.slice(pick.k).join(''), blkCutStart: cut
+            })].concat(kids.slice(1)),
+            splitTail: true,
+            orig: it.orig || it
+          })
+        })];
       }
       if (it.sub || !String(it.t || '').trim()) return null;
       const pieces = splitDescForPaging(it.d);
-      for (let k = pieces.length - 1; k >= 1; k--) {
-        const headIt = Object.assign({}, it, { d: pieces.slice(0, k).join(''), splitHead: true });
-        if (!fitSlice(baseSlice.concat([Object.assign({}, u, { it: headIt })]))) continue;
-        const tailIt = Object.assign({}, it, {
-          t: contName(it.t), d: pieces.slice(k).join(''), splitTail: true
-        });
-        return [Object.assign({}, u, { it: headIt }), Object.assign({}, u, { it: tailIt })];
-      }
-      return null;
+      const pick = chooseCut(pieces, k => fitSlice(baseSlice.concat([Object.assign({}, u, {
+        it: Object.assign({}, it, { d: pieces.slice(0, k).join(''), splitHead: true })
+      })])), 1, allowInside);
+      if (!pick) return null;
+      const headD = pieces.slice(0, pick.k).join('');
+      const cut = cutInPair(pieces, pick.k);
+      const headIt = Object.assign({}, it, {
+        d: pick.mid ? headD : headD.replace(/\n+$/, ''),
+        splitHead: true, blkCutEnd: cut, orig: it.orig || it
+      });
+      const tailIt = Object.assign({}, it, {
+        t: contName(it.t), d: pieces.slice(pick.k).join(''), splitTail: true, blkCutStart: cut,
+        orig: it.orig || it
+      });
+      return [Object.assign({}, u, { it: headIt }), Object.assign({}, u, { it: tailIt })];
     };
     /* 长文条目（香香这种整页大的棋手卡）当前页放不下时，按句读把正文切开：
        前段填满这一页，后段标「（续）」接到下一页，避免上一页留一大片空白。
@@ -191,29 +271,37 @@ function paginate(base, units, scale, painter, ctx, startNo = 0) {
     const splitTextAfter = (baseSlice, u) => {
       const it = u && u.it;
       if (!it || it.table) return null;
+      /* 这一条单独放到一页上放得下吗：放得下就整条搬到下一页，不在这里切
+         （切了就会把「调整后」那一对拆到两页）；放不下才在本页切开填满 */
+      const allowInside = !fitSlice([u]);
       if (Array.isArray(it.kids) && it.kids.length) {
-        return splitOversize(baseSlice, u);
+        return splitOversize(baseSlice, u, allowInside);
       }
       if (it.sub || !String(it.t || '').trim()) return null;
       if (!canContinue(u)) return null;
       const pieces = splitDescForPaging(it.d);
-      /* 前后都至少留两段，避免把一句话拆成孤零零的尾巴 */
-      for (let k = pieces.length - 2; k >= 2; k--) {
-        const head = Object.assign({}, u, {
+      /* 块边界切点优先；句读切点前后各留两段，避免把一句话拆成孤零零的尾巴 */
+      const pick = chooseCut(pieces, k => (k <= pieces.length - 2 || pieces[k - 1].endsWith('\n\n'))
+        && fitSlice(baseSlice.concat([Object.assign({}, u, {
           it: Object.assign({}, it, { d: pieces.slice(0, k).join(''), splitHead: true })
-        });
-        if (fitSlice(baseSlice.concat([head]))) {
-          const tail = Object.assign({}, u, {
-            it: Object.assign({}, it, {
-              t: contName(it.t),
-              d: pieces.slice(k).join(''),
-              splitTail: true
-            })
-          });
-          return [head, tail];
-        }
-      }
-      return null;
+        })])), 2, allowInside);
+      if (!pick) return null;
+      const headD = pieces.slice(0, pick.k).join('');
+      const cut = cutInPair(pieces, pick.k);
+      const head = Object.assign({}, u, {
+        it: Object.assign({}, it, {
+          d: pick.mid ? headD : headD.replace(/\n+$/, ''),
+          splitHead: true, blkCutEnd: cut, orig: it.orig || it
+        })
+      });
+      const tail = Object.assign({}, u, {
+        it: Object.assign({}, it, {
+          t: contName(it.t),
+          d: pieces.slice(pick.k).join(''),
+          splitTail: true, blkCutStart: cut, orig: it.orig || it
+        })
+      });
+      return [head, tail];
     };
     let lo = 1, hi = units.length - i, best = 1;
     while (lo <= hi) {
@@ -231,7 +319,8 @@ function paginate(base, units, scale, painter, ctx, startNo = 0) {
     /* 一条就撑破整页：切开，让内容自然续到下一页，而不是溢出画布。
        棋手卡在技能边界拆，续页保留棋手名 +「（续）」，立绘继续画 */
     if (best === 1 && !fits(1) && units[i].kind === 'item') {
-      const parts = splitOversize([], units[i]);
+      /* 这一条从页首起就放不下：必须在本页切，对内部的下刀允许（放下一页也一样溢出） */
+      const parts = splitOversize([], units[i], true);
       if (parts) {
         units.splice(i, 1, parts[0], parts[1]);
         continue;
@@ -677,7 +766,9 @@ function render() {
 
   syncPager();
   fitPreview();
-  updateSrcPanel();     /* 右侧原文栏：整篇原文，只在内容变化时刷新，不跟翻页 */
+  /* 右侧原文栏：整篇原文，只在内容变化时刷新，不跟翻页。
+     定义在稍后加载的 出图_交互.js，早期重排时可能还没就绪，做一次防御 */
+  if (typeof updateSrcPanel === 'function') updateSrcPanel();
 }
 
 function syncPager() {
