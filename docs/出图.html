@@ -357,6 +357,47 @@
   .lexRemember { margin-top: 8px; padding: 6px 10px; font-size: 11px; }
   .lexRemember:disabled { opacity: .55; cursor: default; }
 
+  /* ---- 编辑草稿提示条 / 删卡撤销 ---- */
+  #draftBar {
+    display: flex; align-items: center; gap: 10px; flex: none;
+    padding: 8px 18px; background: #1b2333; border-bottom: 1px solid #2e3a52;
+    font-size: 12.5px; color: #cfe0ff;
+  }
+  #draftBar[hidden] { display: none; }
+  #draftBarText { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #draftBar button {
+    flex: none; padding: 5px 12px; font-family: inherit; font-size: 12px; font-weight: 600;
+    color: var(--text); background: #2b3142; border: 1px solid #3a4152; border-radius: 7px; cursor: pointer;
+  }
+  #draftBar button:hover { border-color: #4d8bff; color: #cfe0ff; }
+  #draftBar #draftRestore { color: #14161c; background: #d8a94e; border-color: #d8a94e; }
+  #draftBar #draftRestore:hover { filter: brightness(1.1); color: #14161c; }
+  #draftBar button[hidden] { display: none; }
+  #draftBar[data-mode="error"] { flex-wrap: wrap; align-items: flex-start; background: #3a2323; border-bottom-color: #6b3a3a; }
+  #draftBar[data-mode="error"] #draftBarText { white-space: normal; line-height: 1.55; }
+  #draftBar #draftRetry { color: #fff; background: #a44a3f; border-color: #c66a5d; }
+  #draftBar #draftRetry:disabled { opacity: .6; cursor: default; }
+  .undoToast {
+    position: fixed; left: 50%; bottom: 84px; transform: translateX(-50%); z-index: 70;
+    display: flex; align-items: center; gap: 12px; padding: 10px 14px;
+    background: #232a38; border: 1px solid #3a4152; border-radius: 10px;
+    box-shadow: 0 12px 30px rgba(0,0,0,.5); font-size: 12.5px; color: var(--text);
+  }
+  .undoToast .undoMsg { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .undoToast button {
+    flex: none; padding: 5px 12px; font-family: inherit; font-size: 12px; font-weight: 600;
+    color: #14161c; background: #d8a94e; border: 1px solid #d8a94e; border-radius: 7px; cursor: pointer;
+  }
+  .undoToast button:hover { filter: brightness(1.1); }
+  /* 导出失败：红色边框，按钮改成普通的「知道了」 */
+  .failToast { border-color: #6b3a3a; }
+  .failToast .undoMsg { color: #ffd0d0; }
+  .failToast button { color: var(--text); background: #2b3142; border-color: #3a4152; }
+  .failToast button:hover { filter: none; border-color: #4d8bff; }
+  /* 配图一直没加载：默认「继续等」是主按钮，「不等了」用中性样式 */
+  .waitImgsToast .waitSkip { color: var(--text); background: #2b3142; border-color: #3a4152; }
+  .waitImgsToast .waitSkip:hover { filter: none; border-color: #4d8bff; }
+
   /* ---- 状态条：平时一行，点开改封面 ---- */
   #statusWrap { padding: 10px 18px; border-bottom: 1px solid var(--line); flex: none; }
   #statusBar {
@@ -590,6 +631,14 @@
     </div>
   </div>
 
+  <!-- 编辑草稿：打开时提示恢复；保存失败时提示重试，不自动套用旧草稿 -->
+  <div id="draftBar" hidden>
+    <span id="draftBarText"></span>
+    <button id="draftRetry" type="button" hidden>重试保存</button>
+    <button id="draftRestore" type="button">恢复</button>
+    <button id="draftDiscard" type="button">丢弃</button>
+  </div>
+
   <!-- 质检单独一块：固定在编辑区上方，点条目跳到正文时这一块不跟着滚 -->
   <div id="auditWrap">
     <div id="auditHead">质检</div>
@@ -674,14 +723,14 @@
 </div>
 
 <script src="特殊库.js?v=20261130b"></script>
-<script src="出图_基础.js?v=20261130y"></script>
+<script src="出图_基础.js?v=20261206a"></script>
 <script src="出图_立绘.js?v=20261106a"></script>
-<script src="出图_状态.js?v=20261128a"></script>
-<script src="出图_排版.js?v=20261130a"></script>
-<script src="出图_分页.js?v=20261130b"></script>
-<script src="出图_交互.js?v=20261130a"></script>
-<script src="出图_导入.js?v=20261130a"></script>
+<script src="出图_状态.js?v=20261206b"></script>
+<script src="出图_排版.js?v=20261207a"></script>
+<script src="出图_分页.js?v=20261207b"></script>
+<script src="出图_交互.js?v=20261205c"></script>
+<script src="出图_导入.js?v=20261204a"></script>
 <script src="出图_数值表.js?v=20261104k"></script>
-<script src="出图_导入导出.js?v=20261201a"></script>
+<script src="出图_导入导出.js?v=20261206b"></script>
 </body>
 </html>

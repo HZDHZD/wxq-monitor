@@ -267,7 +267,8 @@ function loadNewsList(limit, attempt) {
         finish(null, o.data.items.map(it => ({
           id: String(it.iNewsId || ''),
           title: String(it.sTitle || '').trim(),
-          time: it.sIdxTime || ''
+          time: it.sIdxTime || '',
+          channels: listChannels(it)
         })).filter(it => it.id));
       } else {
         finish(new Error('公告列表接口返回异常（接口偶发返回非 JSONP 数据，请重试）'));
@@ -276,6 +277,33 @@ function loadNewsList(limit, attempt) {
     sc.onerror = () => finish(new Error('公告列表请求失败'));
     document.head.appendChild(sc);
   });
+}
+
+/* 列表接口每条公告带的频道：体验服公告挂在「体验服专区」（7343 / 7344） */
+function listChannels(it) {
+  return ((it && it.sChannelInfoJson) || [])
+    .map(c => String((c && c.sChannelId) || ''))
+    .filter(Boolean);
+}
+
+/* 服务器判定唯一入口：体验服专区频道 > 详情标签 140206 > 标题含「体验服」。
+   三层都没有就是正式服。列表项只有自动抓最新时才有；9.29 开服公告这类
+   标签为空、只带频道，靠第一层或标题兜底 */
+function judgeServer(msg, listItem) {
+  const ch = (listItem && listItem.channels) || [];
+  if (ch.indexOf('7343') >= 0 || ch.indexOf('7344') >= 0) return '体验服';
+  const tags = String((msg && msg.sTagIds) || '').split(',');
+  if (tags.some(t => t.trim() === '140206')) return '体验服';
+  if (/体验服/.test((msg && msg.sTitle) || '')) return '体验服';
+  return '正式服';
+}
+
+/* 标题归一化：只去行首装饰符号（●○■□◆◇等）。
+   注意：数字编号（1.、2.4.）和中文编号（一、）是层级信息，不是垃圾，这里不能删 */
+function titleNorm(s) {
+  let t = clean(s);
+  t = t.replace(/^[●○◯■□◆◇▪▫※★☆\s]+/, '');
+  return t.trim();
 }
 
 /* 最新一篇「更新公告」：跳过「预告」类（只有时间地点，没有正文调整） */

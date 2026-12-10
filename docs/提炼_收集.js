@@ -509,7 +509,7 @@ function auditNotice(data) {
     let total = 0;
     const bad = [];
     data.sections.forEach((sec, si) => {
-      if (!si) return;                       /* 第一章本来就压缩，不参与原文比对 */
+      if (!sec.raw) return;                  /* 压缩过的章节正文和原文不同，逐字比对全是假报警（18915134） */
       sec.groups.forEach((g, gi) => g.items.forEach((it, ii) => {
         String(it.d || '').split('\n').forEach(line => {
           const n = auditNorm(line);
@@ -561,9 +561,9 @@ function auditNotice(data) {
     });
   }));
   /* 第一章会压缩，逐句比对全是误报；只核对“开头是不是从整句开始”：
-     压缩允许整句删掉（狼魂不灭只留变动的那句），但不允许从半句中间开始
-     （李信「期间受到伤害降低75%…」、神明垂佑「20%体型提升…」）。
-     另外，第一句很短、又带数字的独立属性行（御法斗篷「法术防御力+20」）
+     压缩不删任何未变整句（变化前的未变分句也保留），正文开头只可能落在
+     句首 / 整句边界；从半句中间开始说明段首上下文丢了。
+     另外，第一句很短、又带数字的独立属性行（如「法术防御力+20」）
      整句丢了也要报。多行对照排成两段式的，单独列成「请看一眼」 */
   out.content = [];
   out.look = [];
@@ -619,7 +619,7 @@ function auditNotice(data) {
     }
   };
   data.sections.forEach((sec, si) => {
-    if (si !== 0) return;                    /* 后面的章节照抄，已由 text 逐行比对 */
+    if (sec.raw) return;                     /* 照抄章节已由 text 逐行比对；压缩章节查开头和多行对照 */
     sec.groups.forEach((g, gi) => (g.items || []).forEach((it, ii) => {
       const kids = it.kids || [];
       if (kids.length) kids.forEach(k => auditItem(k, si, gi, ii, `${it.t} → ${k.t}`));

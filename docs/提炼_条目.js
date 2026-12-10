@@ -151,7 +151,9 @@ function makeItems(lines, grpName, allowSkill, flat, newScope, guessNames, verba
     /* 三级标签独占一条，后续条目单独解析 */
     const headTitle = numHeadTitle(lines[i].text);
     if (isSubLabel(lines, i) || headTitle) {
-      let t = headTitle || lines[i].text.trim();
+      /* 标题保留原文编号（用户 2026-12-02 确认编号要留着）；
+         headTitle 只用来判断「这是不是编号标题」，不再拿它替换显示文本 */
+      let t = lines[i].text.trim();
       /* 同一组里多个阵营/牌类都有「新增 / 调整」：带上父级名字，避免重名小节 */
       if (headTitle && scopeState && scopeState.scope) t = scopeState.scope + ' · ' + headTitle;
       /* 与分组同名的小标题不重复渲染 */

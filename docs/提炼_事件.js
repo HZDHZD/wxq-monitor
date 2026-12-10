@@ -1,6 +1,6 @@
 /* 本文件由 公告提炼.html 拆出，按函数名定位（行号会漂移） */
 /* ====================  事件  ==================== */
-async function fetchAndParse(id) {
+async function fetchAndParse(id, listItem) {
   setStatus('正在抓取公告…');
   $('#btnFetch').disabled = true;
   try {
@@ -12,7 +12,7 @@ async function fetchAndParse(id) {
     const dm = String(msg.sTitle || msg.sDesc || '').match(/(\d{1,2})月(\d{1,2})日/);
     const meta = {
       date: dm ? (+dm[1]) + '.' + (+dm[2]) : '',
-      server: /体验服/.test(msg.sTitle || '') ? '体验服' : '正式服',
+      server: judgeServer(msg, listItem),
       title: msg.sTitle || ''
     };
     prepareAndRender(sections, meta);
@@ -96,8 +96,8 @@ document.addEventListener('change', e => {
 });
 
 /* 自动化入口：抓取 + 解析，返回整篇数据（第一章 + 局外原文） */
-async function autoNotice(id) {
-  if (!await fetchAndParse(id)) throw new Error('抓取失败，请检查公告编号或网络');
+async function autoNotice(id, listItem) {
+  if (!await fetchAndParse(id, listItem)) throw new Error('抓取失败，请检查公告编号或网络');
   return wholeData();
 }
 
@@ -105,7 +105,7 @@ async function autoNotice(id) {
 async function autoLatest() {
   const it = pickLatest(await loadNewsList(12));
   if (!it) throw new Error('没有取到公告列表');
-  return { id: it.id, title: it.title, data: await autoNotice(it.id) };
+  return { id: it.id, title: it.title, data: await autoNotice(it.id, it) };
 }
 
 /* 出图页在本地双击（file://）打开时读不到这边的 window（跨源），

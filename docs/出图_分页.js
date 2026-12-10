@@ -25,11 +25,8 @@ function flattenUnits(sections, hideFirstBar) {
   const units = [];
   (sections || []).forEach((sec, si) => {
     const secName = sec.name || '';
-    /* 第一章（核心玩法更新）不画章节标题条：整篇就这一章，标题没有信息量，
-       直接从第一个分组（棋手调整 / 英雄调整…）开始。章节名仍保留在数据里，
-       分套、续页归属照旧靠它。
-       只对所在这一套的第一位生效，不按名字全文匹配——否则后面章节名里
-       出现「核心玩法」字样时会被误吞标题条 */
+    /* 章节名为空（体验服常见）时不画章节标题条：没有文字可写。
+       有名字的章节（含第一章「核心玩法更新」）每页都画，2026-12-07 用户确认 */
     if (!(si === 0 && hideFirstBar)) units.push({ kind: 'sec', name: secName, secName });
     (sec.groups || []).forEach(grp => {
       const grpName = grp.name || '';
@@ -48,7 +45,7 @@ function flattenUnits(sections, hideFirstBar) {
 function buildPageCfg(base, slice, noTitle) {
   const sections = [];
   let curSec = null, curGrp = null;
-  /* cont：这一页不是从章节开头开始，续页不再重复画章节标题条 */
+  /* cont：这一页不是从章节开头开始；仍按章节名重画标题条，只用于标记分页来源 */
   const openSec = (name, cont) => {
     curSec = { name: (name || ''), cont: !!cont, groups: [] };
     sections.push(curSec);
@@ -414,10 +411,9 @@ function paginateBalanced(base, units, scale, painter, ctx, startNo = 0) {
       }
     }
   }
-  /* 从上一页尾部搬 m 条到尾页，取两页填充率中较低者最大的方案：
-     尾页不至于只剩一小块，上一页也不会被摊得太空。
+  /* 尾页不足 20%：从上一页尾部搬最少的条目，让尾页刚过 20% 就停，
+     上一页保持排满（≥40%），不做最后两页等高（用户 2026-12-01 确认的规则）。
      上一页低于 40% 或尾页溢出时停止（m 再大只会更糟） */
-  let best = null, bestFill = 0.2;
   for (let m = 1; m < prev.length; m++) {
     const a = prev.slice(0, prev.length - m);
     if (!canEnd(a[a.length - 1])) continue;
@@ -426,10 +422,9 @@ function paginateBalanced(base, units, scale, painter, ctx, startNo = 0) {
     const b = prev.slice(prev.length - m).concat(last);
     const hb = probe(b, true).h;
     if (hb > capB) break;
-    const fill = Math.min(ha / capA, hb / capB);
-    if (fill > bestFill) { bestFill = fill; best = [a, b]; }
+    if (hb >= capB * 0.2) return greedy.slice(0, n - 2).concat([a, b]);
   }
-  return best ? greedy.slice(0, n - 2).concat([best[0], best[1]]) : greedy;
+  return greedy;
 }
 
 function pageTopY(size) {
@@ -575,6 +570,20 @@ function paintPage(ctx, i) {
   paintSunset(ctx, pg.cfg, pg.scale || fixedScale, pg.offset);
 }
 
+/* 分页探测只需要高度和填充率，不需要真的把像素画出来。
+   这里临时把绘制类方法换成空操作，measureText / font / 变换等测量能力保持不变；
+   排完立即恢复，可见页和导出仍用真实绘制。 */
+const MEASURE_NOOP_OPS = ['fill', 'stroke', 'fillRect', 'strokeRect', 'clearRect',
+  'fillText', 'strokeText', 'drawImage', 'drawFocusIfNeeded', 'putImageData', 'clip'];
+function withMeasureCtx(ctx, fn) {
+  const saved = MEASURE_NOOP_OPS.map(k => ({ k, own: Object.prototype.hasOwnProperty.call(ctx, k), v: ctx[k] }));
+  MEASURE_NOOP_OPS.forEach(k => { ctx[k] = function () {}; });
+  try { return fn(); }
+  finally {
+    saved.forEach(s => { if (s.own) ctx[s.k] = s.v; else delete ctx[s.k]; });
+  }
+}
+
 /* 套内章节序号：每套各自从「一、」开始，第二套不会顶着「二、」开场 */
 const CN_NUM = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十',
   '十一', '十二', '十三', '十四', '十五', '十六', '十七', '十八', '十九', '二十'];
@@ -660,6 +669,8 @@ function render() {
   cv.width = W;
   cv.height = H;
   const ctx = cv.getContext('2d');
+  /* 缓存只服务本次整篇排版；翻页时会复用当前页已有结果，不重新清空 */
+  if (typeof clearWrapTextCache === 'function') clearWrapTextCache();
 
   const base = {
     W, H,
@@ -681,10 +692,9 @@ function render() {
      renderScope 为空时跟着编辑里的局内 / 局外标签走；导出「全部」时两篇一起排 */
   const scope = renderScope === 'all' ? 'all'
     : (renderScope === 'in' || renderScope === 'out' ? renderScope : state.part);
-  /* 第一章的标题条什么时候不画：名称含「核心玩法」，或者整篇没有章节名（体验服常见）。
-     只对全局第一章生效，局外那套照常画 */
+  /* 只有章节名为空时才不画标题条；第一章「核心玩法更新」有名字也照画（2026-12-07 用户确认） */
   const firstSec = state.sections[0];
-  const firstBarless = !!firstSec && (!String(firstSec.name || '').trim() || isCoreSec(firstSec));
+  const firstBarless = !!firstSec && !String(firstSec.name || '').trim();
   /* 合并开关：第一章之后直接接局外章节，共用一张封面、页码连续、章节序号一路往下排。
      导出菜单显式选「局内 / 局外」时仍单独出篇，只有预览和「全部」走合并册 */
   const merged = !!state.mergeParts && renderScope !== 'in' && renderScope !== 'out';
@@ -729,7 +739,8 @@ function render() {
     });
     /* 空分组不出封面，也不占页码 */
     if (!flattenUnits(b.sections, b.hideFirstBar).length) return;
-    const pgs = [{ cover: true, cfg: b }].concat(fitSetPages(ctx, b, paintSunset, fixedScale, st.key));
+    const pgs = [{ cover: true, cfg: b }].concat(
+      withMeasureCtx(ctx, () => fitSetPages(ctx, b, paintSunset, fixedScale, st.key)));
     /* 合并册只有一册：套名留空，导出文件名按 _1、_2 连续编号 */
     pgs.forEach((pg, j) => { pg.setName = st.name; pg.setIndex = j; });
     pagesCache.push(...pgs);
@@ -769,6 +780,8 @@ function render() {
   /* 右侧原文栏：整篇原文，只在内容变化时刷新，不跟翻页。
      定义在稍后加载的 出图_交互.js，早期重排时可能还没就绪，做一次防御 */
   if (typeof updateSrcPanel === 'function') updateSrcPanel();
+  /* 编辑内容变化后自动存草稿：防抖 + 内容签名，翻页等未改内容的渲染不会重复写 */
+  if (typeof scheduleDraftSave === 'function') scheduleDraftSave();
 }
 
 function syncPager() {

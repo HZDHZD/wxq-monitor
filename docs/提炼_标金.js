@@ -117,10 +117,11 @@ function buildDescRaw(lines, verbatim) {
     preIdx.slice(1).forEach(bi => {
       /* 「调整后」紧挨着下一档的「调整前」时，切点必须在它后面，否则上一档丢调整后；
          只有中间隔了档位标签（如「10级」）才把标签留给下一档 */
-      const prevLine = lines[bi - 1] || '';
-      const isLabel = prevLine && !/^调整[前后]/.test(prevLine) &&
-        !/[。；;，,、]$/.test(prevLine) && prevLine.length <= 14;
-      const cut = isLabel ? bi - 1 : bi;
+      /* 一档到「调整后」行结束：「调整后」之后、下一档「调整前」之前的行
+         （「第一次：」、模块更名这类标题）统一归下一档，不能粘到上一档句尾 */
+      let lastA = -1;
+      for (let k = bi - 1; k >= 0; k--) if (/^调整后/.test(String(lines[k] || ''))) { lastA = k; break; }
+      const cut = lastA >= 0 ? Math.min(bi, lastA + 1) : bi;
       if (cut > cuts[cuts.length - 1]) cuts.push(cut);
     });
     cuts.push(lines.length);
@@ -305,13 +306,15 @@ function descArrs(s) {
 /* 箭头全部落在方括号内时，方括号圈的是「被替换的那一段」，两侧数字按位置
    一一对应；两侧数字序列完全一致说明这些值两版都写着、属于共用内容，
    不能按「只在一侧出现」标金（撕裂「[撕裂：达到2层时…5%… → 伤口：达到
-   2层时…5%…]」两侧都是 2层/5%，不该标） */
+   2层时…5%…]」两侧都是 2层/5%，不该标）。
+   2026-12-01 用户口径：只比数字本体、不比紧跟的单位——「指定1名」对「周围1格」
+   数值都是 1，值没变就不标金（单位不同也按同值处理） */
 function clearSameBracketVals(s) {
   const seqNums = str => {
     const out = [];
     const re = new RegExp(VAL_ARR_SRC + '|' + VAL_NUM_SRC, 'g');
     let m;
-    while ((m = re.exec(str))) out.push(valKey(m[0], str[m.index + m[0].length] || ''));
+    while ((m = re.exec(str))) out.push(m[0]);
     return out;
   };
   return String(s).split('\n').map(line => {
@@ -358,6 +361,8 @@ function markChangedVals(text, lines) {
     return arr;
   };
   const scrub = s => s.split(VAL_OPEN).join('').split(VAL_CLOSE).join('');
+  /* 被删掉的内容属于旧版原话：它不能证明「新版里还有这个数」 */
+  const stripDel = s => String(s).replace(/【删】[\s\S]*?【\/删】/g, '');
   const preBig = findBigs(t);
   if (preBig.length) {
     let out = '', last = 0;
@@ -409,6 +414,10 @@ function markChangedVals(text, lines) {
     const cmpRe = new RegExp('(?:由|从)?\\s*(' + VAL_NUM_SRC + ')([^，。；]{0,8}?)(降低至|降低到|下调至|提升至|提高至|上调至|增加至|增至|调整为|改为|变为|变成)\\s*(' + VAL_NUM_SRC + ')', 'g');
     let cm;
     while ((cm = cmpRe.exec(t))) {
+      /* 档位标签不是旧值：「10级：狐火伤害提升至65」里的 10 是标题，
+         旧值与动词之间夹着冒号，说明这句不是「旧值 → 新值」的对照。
+         真对照中间只隔量词（由7点降低至5点 / 从4格提升至6格 / 原200级调整为999级） */
+      if (/[：:]/.test(cm[2])) continue;
       const i1 = cm.index + cm[0].indexOf(cm[1]);
       const i2 = cm.index + cm[0].length - cm[4].length;
       cmpAt.push([i1, i1 + cm[1].length], [i2, i2 + cm[4].length]);
@@ -519,6 +528,15 @@ function markChangedVals(text, lines) {
     return r.bestSc >= 0.5 ? r.best : null;
   };
   if (t.indexOf('→') < 0) return t.split(BIG_OPEN).join('').split(BIG_CLOSE).join('');
+  /* 方括号区间：压缩器用它圈住「被替换的那一段」 */
+  const brSpans = [];
+  {
+    let d = 0, st = -1;
+    for (let i = 0; i < t.length; i++) {
+      if (t[i] === '[') { if (!d) st = i; d++; }
+      else if (t[i] === ']' && d) { d--; if (!d && st >= 0) { brSpans.push([st, i + 1]); st = -1; } }
+    }
+  }
   /* 箭头两侧各自划段比较：默认只跟紧挨箭头的那一个分句比，避免同一句里别处
      出现过的同值把标记吃掉（海诺「150+150% → 100+200%」里的 100）。
      一个箭头横跨多个分句时（「A；B → A'；B'」）只比相邻分句会拿错参照，
@@ -566,6 +584,17 @@ function markChangedVals(text, lines) {
       if (lr0) { la = lr0.a; lb = lr0.b; }
       if (rr0) { ra = rr0.a; rb = rr0.b; }
     }
+    /* 方括号只圈「被替换的那一段」：箭头落在方括号里时，比较范围裁到括号内，
+       括号外（两版共用文字、后面挂着的删除说明）的数字不参与「另一边有没有这个值」。
+       否则「[50+100% → 100+200%]…【删】…100%…【/删】」里删除句的 100%
+       会把左侧真变化的 100% 判成没变（鲁班七号 10 级） */
+    const br = brSpans.find(([a, b]) => lb >= a && lb < b);
+    if (br) {
+      la = Math.max(la, br[0] + 1);
+      ra = Math.max(ra, br[0] + 1);
+      lb = Math.min(lb, br[1] - 1);
+      rb = Math.min(rb, br[1] - 1);
+    }
     const lt = t.slice(la, lb), rt = t.slice(ra, rb);
     const tier = tierAt(la);
     /* 档位行（「10级：」）里数值段被截成了一小串「100+100%」，
@@ -583,7 +612,9 @@ function markChangedVals(text, lines) {
       const q = t.slice(k, lb).replace(/【[^】]*】/g, '');
       if (q !== lt) lr = ctxRight(q);
     }
-    const ln = descNums(lt), lr2 = descArrs(lt), rn = descNums(rt), rr2 = descArrs(rt);
+    /* 被删掉的那段属于旧版，不参与「另一侧有没有这个数」的判断 */
+    const ltN = stripDel(lt), rtN = stripDel(rt);
+    const ln = descNums(ltN), lr2 = descArrs(ltN), rn = descNums(rtN), rr2 = descArrs(rtN);
     /* 找不到对应的调整后分句时留空，交给后面的整段数值集合回退；
        不能拿右侧那一小段来比（「→ 回合开始时」里没有数字，会把左侧没变的
        「1张」判成变化，大改写区间里就会凭空标金） */
@@ -638,10 +669,12 @@ function markChangedVals(text, lines) {
     if (!done) {
       /* 一条里出现多个箭头时（就地标变化），分段要停在箭头处，
          否则左段会把下一个箭头的旧值也包进来，那个旧值就被当成没变 */
+      /* 换行也是边界：右段越过换行会把下一行的行首标签（「回合8：」）吞进来，
+         没有「调整前/调整后」可对照时，标签里的数字会被当成变化标金 */
       let ls = ap;
-      while (ls > 0 && !/[，；。：→]/.test(t[ls - 1])) ls--;
+      while (ls > 0 && !/[，；。：→\n]/.test(t[ls - 1])) ls--;
       let re2 = ap + 1;
-      while (re2 < t.length && !/[，；。：→]/.test(t[re2])) re2++;
+      while (re2 < t.length && !/[，；。：→\n]/.test(t[re2])) re2++;
       pushPair(ls, ap, ap + 1, re2);
     }
   }
@@ -722,14 +755,6 @@ function markChangedVals(text, lines) {
   /* 方括号是压缩器给「被替换的那一段」划的边界：括号外的文字两版都写，
      属于共用上下文。一行里的箭头全都落在方括号里时，括号外的数字不是被替换的值，
      不按「只在一侧出现」标金（并购红利「[达到上限时 → 单回合内合成第4次时]随机获得1张…」） */
-  const brSpans = [];
-  {
-    let d = 0, st = -1;
-    for (let i = 0; i < t.length; i++) {
-      if (t[i] === '[') { if (!d) st = i; d++; }
-      else if (t[i] === ']' && d) { d--; if (!d && st >= 0) { brSpans.push([st, i + 1]); st = -1; } }
-    }
-  }
   const inBracketAt = p => brSpans.some(([a, b]) => p >= a && p < b);
   const sharedOutside = p => {
     if (!brSpans.length || inBracketAt(p)) return false;
@@ -879,6 +904,16 @@ function isSubLabel(lines, i) {
   const selfLk = lexLookup(t);
   if (i === 0 && l.bold && !(selfLk && (selfLk.kind === 'hero' || selfLk.kind === 'lord'))
     && (numHeadTitle(lines[1].text) || cardTitleText(lines[1].text) || lexLookup(lines[1].text))) return true;
+  /* 「备战时间调整 / 段位调整」后面直接跟多行「对象：旧值 → 新值」时，
+     标题是这张数值表卡的名字，不是罩住后续条目的三级标签。
+     至少两行数据，避免把普通的一行说明误当表格；明确的结构小节仍优先保留。 */
+  if (i === 0 && lines.length >= 3 && !SUB_SECTION_RE.test(t)) {
+    let tableRows = 0;
+    for (let k = 1; k < lines.length; k++) {
+      if (/^[^：:]{1,16}[：:].*(?:→|->)/.test(lines[k].text.trim())) tableRows++;
+    }
+    if (tableRows >= 2) return false;
+  }
   return SUB_RE.test(t);
 }
 

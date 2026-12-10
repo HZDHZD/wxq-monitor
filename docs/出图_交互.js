@@ -18,6 +18,9 @@ function isCoreSec(sec) {
 
 /* 折叠状态：以章节 / 分组对象为键，重建编辑器后依然保持；不写入导出数据 */
 const folded = new WeakSet();
+/* 编辑器整体重建次数：单卡删除的撤销节点只在版本不变时可以直接插回；
+   折叠、切换排序、导入等一旦重建，撤销就先走数据插回再整体重建 */
+let editorVersion = 0;
 /* 排序视图：只显示纯标题卡片，没有输入框，整张卡按住就能拖，换位最省事 */
 let sortMode = false;
 
@@ -38,6 +41,7 @@ function autoGrow(el) {
 }
 
 function buildEditor() {
+  editorVersion++;
   elSections.innerHTML = '';
   elSections.classList.toggle('sort', sortMode);
   state.sections.forEach((sec, si) => {
@@ -424,6 +428,14 @@ if (elBtnBracket) {
   });
 }
 
+/* 单卡删除 / 撤销插回后只刷新序号；其余卡片的输入值、焦点、高度和滚动位置都不动 */
+function refreshItemNumbers(gbody) {
+  [...gbody.querySelectorAll(':scope > .itemRow')].forEach((r, i) => {
+    const no = r.querySelector(':scope > .no, :scope > .sortNo');
+    if (no) no.textContent = String(i + 1);
+  });
+}
+
 /* 按钮：增删 */
 elSections.addEventListener('click', e => {
   const btn = e.target.closest('[data-act]'); if (!btn) return;
@@ -443,13 +455,39 @@ elSections.addEventListener('click', e => {
   } else if (act === 'foldGrp' && si >= 0 && gi >= 0) {
     const g = state.sections[si].groups[gi];
     if (folded.has(g)) folded.delete(g); else folded.add(g);
-  } else if (act === 'delSec' && si > 0) state.sections.splice(si, 1);
-  else if (act === 'addGrp' && si >= 0) {
+  } else if (act === 'delSec' && si > 0) {
+    /* 整章一起删，误点代价大：先弹窗说清会带走多少内容 */
+    const s = state.sections[si];
+    const gN = (s.groups || []).length;
+    const iN = (s.groups || []).reduce((a, g) => a + (g.items || []).length, 0);
+    const name = String(s.name || '').trim() || '未命名章节';
+    openConfirmDlg('删除章节', [
+      '· 章节「' + esc(name) + '」',
+      '· 章内 ' + gN + ' 个分组 / ' + iN + ' 个条目会一起删除',
+      '· 删除后不可恢复'
+    ], '确认删除', () => {
+      state.sections.splice(si, 1);
+      buildEditor(); render();
+    });
+    return;
+  } else if (act === 'addGrp' && si >= 0) {
     /* 新分组要能看见，把章节展开 */
     folded.delete(state.sections[si]);
     state.sections[si].groups.push({ name: '', manual: true, items: [{ t: '', d: '', manual: true }] });
-  } else if (act === 'delGrp' && si >= 0 && gi >= 0) state.sections[si].groups.splice(gi, 1);
-  else if (act === 'joinGrp' && si >= 0 && gi > 0) {
+  } else if (act === 'delGrp' && si >= 0 && gi >= 0) {
+    const g = state.sections[si].groups[gi];
+    const n = (g.items || []).length;
+    const name = String(g.name || '').trim() || '未命名分组';
+    openConfirmDlg('删除分组', [
+      '· 分组「' + esc(name) + '」',
+      '· 组内 ' + n + ' 个条目会一起删除',
+      '· 删除后不可恢复'
+    ], '确认删除', () => {
+      state.sections[si].groups.splice(gi, 1);
+      buildEditor(); render();
+    });
+    return;
+  } else if (act === 'joinGrp' && si >= 0 && gi > 0) {
     /* 并入 / 拆出上一套：只改标记，套号与封面名由分页端统一算 */
     const g = state.sections[si].groups[gi];
     g.join = !g.join;
@@ -457,8 +495,45 @@ elSections.addEventListener('click', e => {
     /* 新条目要能看见，把分组展开 */
     folded.delete(state.sections[si].groups[gi]);
     state.sections[si].groups[gi].items.push({ t: '', d: '', manual: true });
-  } else if (act === 'delItem' && si >= 0 && gi >= 0 && ii >= 0) state.sections[si].groups[gi].items.splice(ii, 1);
-  else if (act === 'upSec' || act === 'downSec') {
+  } else if (act === 'delItem' && si >= 0 && gi >= 0 && ii >= 0) {
+    /* 单张卡删错了最肉疼：先删掉，底部留 5 秒「撤销」，按原位置插回 */
+    const group = state.sections[si].groups[gi];
+    const arr = group.items;
+    const removed = arr.splice(ii, 1)[0];
+    const label = String((removed && removed.t) || '').trim() || '这张卡';
+    /* 排序视图的行结构不同，仍整体重建；普通视图只移除这一行，避免几百个输入框全部重算 */
+    const localRow = !sortMode && row && row.parentNode ? row : null;
+    const localBody = localRow ? row.parentNode : null;
+    const version = editorVersion;
+    if (localBody) {
+      localBody.removeChild(localRow);
+      refreshItemNumbers(localBody);
+      render();
+    } else {
+      buildEditor(); render();
+    }
+    showUndoToast('已删除「' + label + '」', () => {
+      /* 5 秒内换公告 / 删分组：原数组已不在当前树上，按原逻辑忽略 */
+      if (!state.sections[si] || state.sections[si].groups[gi] !== group) return;
+      const at = Math.min(ii, arr.length);
+      arr.splice(at, 0, removed);
+      /* 只有编辑器没被折叠、排序、导入等操作重建，且当前行数与删除后一致，才插回原节点 */
+      const secNow = elSections.children[si];
+      const grpNow = secNow && secNow.querySelectorAll(':scope > .secBody > .grpBox')[gi];
+      const rowsNow = grpNow && grpNow.querySelector(':scope > .grpBody');
+      const canRestoreNode = localRow && version === editorVersion && rowsNow &&
+        rowsNow === localBody && rowsNow.querySelectorAll(':scope > .itemRow').length === arr.length - 1;
+      if (canRestoreNode) {
+        const next = rowsNow.querySelectorAll(':scope > .itemRow')[at] || null;
+        rowsNow.insertBefore(localRow, next);
+        refreshItemNumbers(rowsNow);
+        render();
+      } else {
+        buildEditor(); render();
+      }
+    });
+    return;
+  } else if (act === 'upSec' || act === 'downSec') {
     if (si < 0) return;
     const to = si + (act === 'upSec' ? -1 : 1);
     if (to < 0 || to >= state.sections.length) return;
@@ -805,7 +880,8 @@ function openImportFold() {
 
 /* =======================  预览右侧的原文栏  ======================= */
 /* 整篇公告原文：右侧就是一扇小窗，直接把公告正文的网页渲染出来（加粗/分段/图片都在），
-   不按章节/分组/条目标题切，也不跟翻页联动：自己上下滚，想核哪句就滚到哪句。
+   平时不按章节/分组/条目标题切，也不跟翻页联动：自己上下滚，想核哪句就滚到哪句；
+   点「定位本页」时会跟着滚到这一页第一条的原句（见 locateSrcForItem）。
    数据来自提炼端抓取时整篇存下的 rawHtml；旧 JSON 没有这块时退回纯文本 rawText，
    再退回把各条原句按顺序接起来（不加标题） */
 const elSrcBody = document.getElementById('srcPanelBody');
@@ -863,8 +939,9 @@ function updateSrcPanel() {
     elSrcBody.innerHTML = '';
     const f = document.createElement('iframe');
     f.id = 'srcFrame';
-    /* 不给脚本权限：公告 HTML 里的脚本、事件都跑不起来，只当静态页面看 */
-    f.setAttribute('sandbox', '');
+    /* 不给脚本权限：公告 HTML 里的脚本、事件都跑不起来，只当静态页面看。
+       allow-same-origin 只放开「父页面可读 iframe 内容」，用于「定位本页」时跟着滚原文 */
+    f.setAttribute('sandbox', 'allow-same-origin');
     f.srcdoc = srcFrameDoc(html);
     elSrcBody.appendChild(f);
     if (elSrcInfo) elSrcInfo.textContent = '原网页';
@@ -878,6 +955,68 @@ function updateSrcPanel() {
   }
   elSrcBody.innerHTML = `<pre class="srcAll">${esc(text)}</pre>`;
   if (elSrcInfo) elSrcInfo.textContent = '整篇 · ' + text.split('\n').length + ' 行';
+}
+
+/* ---------- 「定位本页」时，右侧原文跟着对位 ----------
+   右侧有两种形态：iframe（公告原网页）或纯文本 <pre>。都按文本节点找第一处命中，
+   包一层临时高亮再滚到可视区中间。src 是多行时逐行试，太短的行（纯名字）放后面，
+   避免撞上更早的同名标题；都找不到再退回条目标题 */
+function locateSrcLines(it) {
+  const lines = [];
+  String(it.src || '').split('\n').forEach(s => { const v = s.trim(); if (v) lines.push(v); });
+  const t = String(it.t || '').trim();
+  if (t && lines.indexOf(t) < 0) lines.push(t);
+  const strong = lines.filter(s => s.length >= 5);
+  return (strong.length ? strong : lines).slice(0, 4);
+}
+
+function locateInSrcPanel(text) {
+  if (!text) return false;
+  const f = document.getElementById('srcFrame');
+  let doc, root;
+  if (f) {
+    try { doc = f.contentDocument || (f.contentWindow && f.contentWindow.document); } catch (e) { return false; }
+    if (!doc || !doc.body) return false;
+    root = doc.body;
+  } else {
+    doc = document;
+    root = elSrcBody;
+    if (!root || !root.querySelector('.srcAll')) return false;
+  }
+  const NF = doc.defaultView ? doc.defaultView.NodeFilter : NodeFilter;
+  const walker = doc.createTreeWalker(root, NF.SHOW_TEXT, null);
+  let node;
+  while ((node = walker.nextNode())) {
+    const i = node.nodeValue.indexOf(text);
+    if (i < 0) continue;
+    const range = doc.createRange();
+    range.setStart(node, i);
+    range.setEnd(node, i + text.length);
+    const span = doc.createElement('span');
+    span.style.cssText = 'background:#f8e7bb;border-radius:2px;box-shadow:0 0 0 2px #f8e7bb';
+    try { range.surroundContents(span); } catch (e) { continue; }
+    span.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setTimeout(() => {
+      if (span.parentNode) span.parentNode.replaceChild(doc.createTextNode(span.textContent), span);
+    }, 1800);
+    return true;
+  }
+  return false;
+}
+
+function locateSrcForItem(it) {
+  const f = document.getElementById('srcFrame');
+  if (f) {
+    let doc = null;
+    try { doc = f.contentDocument || (f.contentWindow && f.contentWindow.document); } catch (e) { doc = null; }
+    /* srcdoc 还没解析完：等加载完再定位一次 */
+    if (!doc || !doc.body || doc.readyState === 'loading') {
+      f.addEventListener('load', () => locateSrcForItem(it), { once: true });
+      return true;
+    }
+  }
+  for (const line of locateSrcLines(it)) if (locateInSrcPanel(line)) return true;
+  return false;
 }
 
 /* 底栏的选篇弹窗 */
@@ -987,6 +1126,8 @@ function jumpToPageContent() {
   row.scrollIntoView({ behavior: 'smooth', block: 'center' });
   row.classList.add('jumpHit');
   setTimeout(() => row.classList.remove('jumpHit'), 1800);
+  /* 右侧原文跟着滚到这一条的原句；找不到只提示，不影响左侧定位 */
+  if (!locateSrcForItem(first)) jumpHint('左侧已定位；右侧原文没找到这一页的对应句');
 }
 
 const elPgJump = document.getElementById('pgJump');
@@ -1075,6 +1216,47 @@ function upgradeSelection() {
     if (ti) ti.focus();
     jumpHint('已升级成卡片：「' + title + '」');
   } else jumpHint('已升级，往下翻一下就能看到新卡片');
+}
+
+/* 通用确认窗：沿用「撤销升级」那个小窗，删章节 / 删分组前先问一句 */
+function openConfirmDlg(title, lines, okText, onOk) {
+  const dlg = document.getElementById('upgradeDlg');
+  const titleEl = document.getElementById('upgradeDlgTitle');
+  const body = document.getElementById('upgradeDlgBody');
+  const ok = document.getElementById('upgradeDlgOk');
+  const cancel = document.getElementById('upgradeDlgCancel');
+  if (!dlg || !titleEl || !body || !ok || !cancel) { if (onOk) onOk(); return; }
+  titleEl.textContent = title;
+  body.innerHTML = (lines || []).map(s => '<div>' + s + '</div>').join('');
+  ok.hidden = false;
+  ok.textContent = okText || '确认';
+  cancel.textContent = '取消';
+  dlg.hidden = false;
+  ok.onclick = () => { dlg.hidden = true; if (onOk) onOk(); };
+  cancel.onclick = () => { dlg.hidden = true; };
+}
+
+/* 删单张卡后的 5 秒撤销条：底部弹一条，点「撤销」按原位置插回 */
+let undoToastEl = null;
+let undoToastTimer = 0;
+function hideUndoToast() {
+  clearTimeout(undoToastTimer);
+  undoToastTimer = 0;
+  if (undoToastEl && undoToastEl.parentNode) undoToastEl.parentNode.removeChild(undoToastEl);
+  undoToastEl = null;
+}
+function showUndoToast(msg, onUndo, ms) {
+  hideUndoToast();
+  const box = document.createElement('div');
+  box.className = 'undoToast';
+  box.innerHTML = `<span class="undoMsg">${esc(msg)}</span><button class="undoBtn" type="button">撤销</button>`;
+  document.body.appendChild(box);
+  undoToastEl = box;
+  box.querySelector('.undoBtn').addEventListener('click', () => {
+    hideUndoToast();
+    if (onUndo) onUndo();
+  });
+  undoToastTimer = setTimeout(hideUndoToast, ms || 5000);
 }
 
 /* 撤销：先弹小窗说清楚要还原什么，确认后才动数据 */

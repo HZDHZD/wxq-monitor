@@ -131,7 +131,7 @@ function normItemTitle(t, grpName) {
 }
 
 /* 档位 / 属性后缀：属于上一条的说明，不能拼进标题 */
-const DIGEST_TIER = /^(基础技能|技能|被动|技能前摇|技能后摇|\d+级|.{0,8}(攻击速度|攻击力|生命值|法力值|护盾|技能范围|冷却|消耗))$/;
+const DIGEST_TIER = /^(基础技能|技能|被动|技能前摇|技能后摇|\d+级|.{0,8}(攻击速度|攻击距离|攻击力|生命值|法力值|护盾|技能范围|冷却|消耗))$/;
 
 /* 分组标记：[棋手调整] / [天赋调整] 这类从层级里漂出来的标签
    （【/新增】是新增标记的结束符，不是分组名，必须排除） */
@@ -186,6 +186,18 @@ const isRuleTitle = s => !!s && !isChessName(s) && RULE_TITLE_RE.test(String(s).
    不能并进上一位棋手的卡里（「新传说皮肤：乔汐-潮汐回响」曾被当成明先生的技能） */
 const SHOP_NOTICE_RE = /(皮肤|商城|点券|折扣|售卖|限时|礼包|上架)/;
 const isShopNotice = s => SHOP_NOTICE_RE.test(String(s || ''));
+
+/* 无标题段首行是名单外的短名字，且后面紧跟「技能一：」「调整前」这类行：
+   说明这是另一个角色的整块内容，不能并成上一位棋手的无名技能。
+   只认这种形态，正常的技能说明段（首行是一整句话）不受影响 */
+const LOOSE_NAME_RE = /^[\u4e00-\u9fa5·]{2,8}$/;
+const LOOSE_CHILD_RE = /^(技能|被动|主动|秘技|专属|天赋|装备|卡牌)[一二三四五六七八九十\d]*[：:]|^(调整前|调整后|觉醒前|觉醒后)/;
+const looksLikeLooseEntry = lines => {
+  const head = String(lines[0] || '').trim();
+  if (!LOOSE_NAME_RE.test(head) || LEAD_NAME_BAD.test(head)
+    || isRuleTitle(head) || isShopNotice(head)) return false;
+  return lines.slice(1).some(l => LOOSE_CHILD_RE.test(String(l).trim()));
+};
 
 /* 棋手 → 技能：一个棋手一张卡，技能是挂在棋手下面的独立子条目（kids）。
    同一个棋手有多个技能调整时各自一条，不会互相覆盖，也不会被拖到别处。
@@ -355,7 +367,14 @@ function buildChessItems(items, grpName) {
        挂进 kids，避免变成一张张没有立绘的散卡，也能按段边界分页 */
     const owner = out[out.length - 1];
     if (!it.sub && !t && owner && isChessName(owner.t) && !it.table) {
-      const head = String(it.d || '').split('\n')[0].trim();
+      const lines = String(it.d || '').split('\n');
+      const head = (lines[0] || '').trim();
+      /* 名单外的新名字 + 技能行：另起一张卡，别并成上一位棋手的无名技能
+         （宁可多拆一张卡，也不能把另一个角色的内容挂错人） */
+      if (looksLikeLooseEntry(lines)) {
+        out.push(Object.assign({}, it, { t: head, d: lines.slice(1).join('\n').trim() }));
+        continue;
+      }
       if (!isRuleTitle(head)) {
         ensureKids(owner).push(it.src ? { t: '', d: String(it.d || '').trim(), src: it.src }
           : { t: '', d: String(it.d || '').trim() });
@@ -487,6 +506,8 @@ function normalizeSections(sections) {
       (grp.items || []).forEach(raw => {
         let sub = !!raw.sub;
         let t = String(raw.t || '').trim();
+        /* 原文常用 ●○■◆ 做层级符号：符号跟着名字进标题会认不出（立绘 / 归属），统一去掉 */
+        t = t.replace(/^[●○◯■□◆◇▪▫•·※★☆]+\s*/, '').trim();
         let d = normNewSubject(String(raw.d || '').trim());
 
         /* 「● 安琪拉 · 首次秘技」+「首次秘技只会从…」：所谓技能名其实是正文开头的几个字。

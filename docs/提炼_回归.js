@@ -91,7 +91,7 @@ async function regMake(ids, n) {
     setStatus('正在存基准：' + it.id + '…');
     const msg = await loadNews(it.id);
     const html = msg.sContent || '';
-    const meta = { date: '', server: /体验服/.test(msg.sTitle || '') ? '体验服' : '正式服', title: msg.sTitle || '' };
+    const meta = { date: '', server: judgeServer(msg, it), title: msg.sTitle || '' };
     prepareAndRender(parseNotice(html), meta);
     base[it.id] = { title: msg.sTitle || it.title || '', meta, html, snap: regSnapshot(collect()) };
     done.push(it.id + '（' + totalCount + ' 条）');

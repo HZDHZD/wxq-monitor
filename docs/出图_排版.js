@@ -529,11 +529,9 @@ function paintFlow(ctx, cfg, scale, oy, T) {
   let contentH = bodyPad, prev = null;
   blocks.forEach(b => {
     if (b.type === 'sec') {
-      /* 续页首块不再画章节条，高度也不占 */
-      if (!(b.cont && prev === null)) {
-        if (prev !== null) contentH += secGapT;
-        contentH += (b.h || secBarH);
-      }
+      /* 每页都画章节条（2026-12-07 用户确认）：页首不加段前距，照常占高度 */
+      if (prev !== null) contentH += secGapT;
+      contentH += (b.h || secBarH);
     }
     else if (b.type === 'grp') { contentH += grpGapT + (b.h || grpH) + grpGapB; }
     else { b.rows.forEach((r, i) => { contentH += r.h + rowGap(b.rows, i); }); }
@@ -744,27 +742,25 @@ function paintFlow(ctx, cfg, scale, oy, T) {
   let secIdx = 0;
   blocks.forEach(b => {
     if (b.type === 'sec') {
-      /* 续页不重复章节标题 */
-      if (!(b.cont && prev === null)) {
-        if (prev !== null) y += secGapT;
-        secIdx++;
-        const sh = b.h || secBarH;
-        const sl = b.lines || [b.text];
-        if (T.secFill) { rr(ctx, left, y, innerW, sh, secR); ctx.fillStyle = T.secFill; ctx.fill(); }
-        if (T.secAccent) { rr(ctx, left, y, m * 0.009 * s, sh, m * 0.004 * s); ctx.fillStyle = T.secAccent; ctx.fill(); }
-        if (T.secRule) {
-          ctx.strokeStyle = T.secRule; ctx.lineWidth = Math.max(1, m * 0.0022 * s);
-          ctx.beginPath(); ctx.moveTo(left, y + sh); ctx.lineTo(left + innerW, y + sh); ctx.stroke();
-        }
-        setFont(ctx, secS, 700);
-        ctx.fillStyle = T.secText;
-        ctx.textBaseline = 'middle';
-        const sy = y + (sh - sl.length * secLh) / 2;
-        sl.forEach((l, i) => ctx.fillText(l, left + secPadL, sy + secLh * (i + 0.5) + 1));
-        ctx.textBaseline = 'top';
-        if (T.secDecor) T.secDecor(ctx, { x: left, y, w: innerW, h: sh, m, s, idx: secIdx, text: b.text });
-        y += sh;
+      /* 每页都重复画章节条（2026-12-07 用户确认）：续页页首同样画，不加「续」字 */
+      if (prev !== null) y += secGapT;
+      secIdx++;
+      const sh = b.h || secBarH;
+      const sl = b.lines || [b.text];
+      if (T.secFill) { rr(ctx, left, y, innerW, sh, secR); ctx.fillStyle = T.secFill; ctx.fill(); }
+      if (T.secAccent) { rr(ctx, left, y, m * 0.009 * s, sh, m * 0.004 * s); ctx.fillStyle = T.secAccent; ctx.fill(); }
+      if (T.secRule) {
+        ctx.strokeStyle = T.secRule; ctx.lineWidth = Math.max(1, m * 0.0022 * s);
+        ctx.beginPath(); ctx.moveTo(left, y + sh); ctx.lineTo(left + innerW, y + sh); ctx.stroke();
       }
+      setFont(ctx, secS, 700);
+      ctx.fillStyle = T.secText;
+      ctx.textBaseline = 'middle';
+      const sy = y + (sh - sl.length * secLh) / 2;
+      sl.forEach((l, i) => ctx.fillText(l, left + secPadL, sy + secLh * (i + 0.5) + 1));
+      ctx.textBaseline = 'top';
+      if (T.secDecor) T.secDecor(ctx, { x: left, y, w: innerW, h: sh, m, s, idx: secIdx, text: b.text });
+      y += sh;
     } else if (b.type === 'grp') {
       y += grpGapT;
       if (b.text) {

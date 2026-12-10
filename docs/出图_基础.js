@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿/* 本文件由 出图.html 拆出，按函数名定位（行号会漂移） */
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿/* 本文件由 出图.html 拆出，按函数名定位（行号会漂移） */
 /* 线上版本由 同步到线上.bat 从本地复制到仓库 docs 并推送 */
 /* =======================  基础工具  ======================= */
 const FONT = '"PingFang SC","Microsoft YaHei","Hiragino Sans GB","Source Han Sans SC",sans-serif';
@@ -23,10 +23,27 @@ function setFont(ctx, size, weight) {
 const NO_START = '，。、；：！？）】》」』”’%,.;:!?)]}';
 const NO_END = '（【《「『“‘([{';
 
+/* 同一段文字在试页、二分字号、绘制当前页时会重复量很多次。
+   只缓存「文字 + 实际字体 + 宽度」完全一致的换行结果；每次整篇 render 清空，
+   不跨公告保留。存取都复制数组，调用方即使改动返回值也不会污染缓存。 */
+const WRAP_CACHE_MAX = 5000;
+let wrapTextCache = new Map();
+function clearWrapTextCache() {
+  wrapTextCache.clear();
+}
+
 function wrapText(ctx, text, maxWidth) {
   text = stripMarks(String(text == null ? '' : text)
     /* 数字和量词之间不留空格，避免「4 张」被拆成「4」「张」两行 */
     .replace(/(\d)\s+([张枚名点级秒个件次位只层星辰费])/g, '$1$2'));
+  const cacheKey = JSON.stringify([
+    ctx.font, maxWidth,
+    ctx.fontKerning || '', ctx.fontStretch || '', ctx.fontVariantCaps || '',
+    ctx.letterSpacing || '', ctx.wordSpacing || '', ctx.textRendering || '',
+    text
+  ]);
+  const cached = wrapTextCache.get(cacheKey);
+  if (cached) return cached.slice();
   const out = [];
   text.split('\n').forEach(para => {
     /* 说明一律顶格：去掉每行行首的缩进（含空格、Tab、全角空格、不间断空格） */
@@ -65,7 +82,13 @@ function wrapText(ctx, text, maxWidth) {
     }
     if (cur !== '') out.push(cur);
   });
-  return out.length ? out : [''];
+  const lines = out.length ? out : [''];
+  if (wrapTextCache.size >= WRAP_CACHE_MAX) {
+    const oldest = wrapTextCache.keys().next().value;
+    wrapTextCache.delete(oldest);
+  }
+  wrapTextCache.set(cacheKey, lines.slice());
+  return lines;
 }
 
 /* 「觉醒前 / 觉醒后」各占一行，避免挤在同一段 */
@@ -598,6 +621,37 @@ function blockDecor(ctx, lines, x, y, lh, fs, cutEnd, cutStart, src, rgs) {
   ctx.restore();
 }
 
+/* 档位标签：行首这些词只加粗到冒号为止（光杆标签整行加粗）。
+   用 700 字重真加粗，再横向压缩回正常字宽，保持换行与分页 */
+const DESC_LABEL_RE = /^(\s*)((?:[0-9]{1,3}级(?:技能|被动|普攻|主动|大招|奥义|效果|伤害)?|基础技能|被动技能|主动技能|技能前摇|技能后摇|攻击速度|攻击距离|攻击力|生命值|法力值|护盾|技能范围|冷却|消耗|技能任务|秘技任务|专属任务|技能|秘技|专属|被动|主动|奥义|绝技|觉醒|连携)(?:[：:]|$))/;
+
+function descBoldLabel(line) {
+  let rest = String(line || '');
+  let out = '';
+  for (let i = 0; i < 3; i++) {
+    const m = rest.match(DESC_LABEL_RE);
+    if (!m) break;
+    out += m[0];
+    rest = rest.slice(m[0].length);
+  }
+  return out;
+}
+
+/* 用与技能子条目相同的 700 字重画标签；按正常字宽横向压缩，保持原来的换行与分页 */
+function descBoldLabelPaint(ctx, text, x, y, fs, color) {
+  if (!text) return 0;
+  const wN = ctx.measureText(text).width;
+  ctx.save();
+  setFont(ctx, fs, 700);
+  const wB = ctx.measureText(text).width || wN;
+  ctx.translate(x, y);
+  ctx.scale(wB > 0 ? wN / wB : 1, 1);
+  ctx.fillStyle = color;
+  ctx.fillText(text, 0, 0);
+  ctx.restore();
+  return wN;
+}
+
 /* 说明文字按「新增」/【改】数值标记绘制，换行结果与 wrapText 完全一致。
    数值标记可再垫一层底色（valBg），先铺背景再写字，避免遮住相邻文字 */
 function drawDescLines(ctx, lines, text, x, y, lh, base, hi, val, valBg, del, cutEnd, cutStart) {
@@ -622,14 +676,30 @@ function drawDescLines(ctx, lines, text, x, y, lh, base, hi, val, valBg, del, cu
     const rg = rgs[n];
     const mark = rg[0] >= 0 && (spans.length || vals.length || dels.length);
     if (l) {
+      const lb = descBoldLabel(l);
+      let lbW = 0;
+      if (lb) {
+        let lc = base;
+        if (rg[0] >= 0) {
+          const lead = lb.match(/^\s*/)[0].length;
+          const gi = rg[0] + lead;
+          if (spans.some(sp => gi >= sp[0] && gi < sp[1])) lc = hi;
+          if (vals.some(v => gi >= v[0] && gi < v[1])) lc = cVal;
+          if (dels.some(d => gi >= d[0] && gi < d[1]) || lbls.some(d => gi >= d[0] && gi < d[1])) lc = cDel;
+        }
+        lbW = descBoldLabelPaint(ctx, lb, x, y, fs, lc);
+      }
+      const rest = l.slice(lb ? lb.length : 0);
       if (!mark) {
-        ctx.fillStyle = base;
-        ctx.fillText(l, x, y);
+        if (rest) {
+          ctx.fillStyle = base;
+          ctx.fillText(rest, x + lbW, y);
+        }
       } else {
         /* 先按「颜色 + 是否数值 + 是否划删除线」切段 */
         const runs = [];
         let run = '', cur = null, curVal = false, curDel = false;
-        for (let k = 0; k < l.length; k++) {
+        for (let k = lb ? lb.length : 0; k < l.length; k++) {
           const gi = rg[0] + k;
           let col = spans.some(sp => gi >= sp[0] && gi < sp[1]) ? hi : base;
           const isVal = vals.some(v => gi >= v[0] && gi < v[1]);
@@ -650,7 +720,7 @@ function drawDescLines(ctx, lines, text, x, y, lh, base, hi, val, valBg, del, cu
         /* 数值段垫底色（左右各留一点内边距）；已删除的段不垫 */
         if (valBg) {
           const px = fs * 0.10, py = fs * 0.10, bh = fs * 1.18, br = fs * 0.26;
-          let bx = x;
+          let bx = x + lbW;
           runs.forEach(r => {
             const w = ctx.measureText(r.t).width;
             if (r.v && !r.d) {
@@ -663,7 +733,7 @@ function drawDescLines(ctx, lines, text, x, y, lh, base, hi, val, valBg, del, cu
         }
 
         /* 再写字；删除段横划一道删除线 */
-        let cx = x;
+        let cx = x + lbW;
         runs.forEach(r => {
           ctx.fillStyle = r.c;
           ctx.fillText(r.t, cx, y);

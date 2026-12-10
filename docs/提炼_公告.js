@@ -44,6 +44,9 @@ function parseNotice(html) {
   /* 一行一个 <p>、全文没有 <br> 的公告（18863590）：逐 P 解析会把每行都当成新条目，
      先把同一分组内连续的行攒成一块，再统一判断标题和正文 */
   const flat = !host.querySelector('br') && host.querySelectorAll('p').length >= 3;
+  /* 原文用 <h2> 分层时，分组标题在 h2 里，段首整行加粗就是条目；
+     没有 h2 的公告才靠段首加粗当分组标题 */
+  const hasH2 = !!host.querySelector('h2');
   /* 原文没有任何加粗信息（纯文本粘贴），或整篇没有标题标签（加粗只用来标分类、
      条目名本身没加粗）时，才允许按短名猜标题 */
   const guessNames = (flat && !host.querySelector('strong, b')) || !host.querySelector('h1, h2, h3');
@@ -87,7 +90,7 @@ function parseNotice(html) {
   };
   const openGrp = name => {
     if (!sec) openSec('未分类');
-    grp = { name, items: [] };
+    grp = { name: titleNorm(name), items: [] };
     sec.groups.push(grp);
     grpState = { role: '', scope: '' };
     lastHeroItem = null;
@@ -181,8 +184,11 @@ function parseNotice(html) {
           addSrc(lastHeroItem, it.src || line);
           return;
         }
-        /* 「10级 / 攻击力 / 基础技能」这类档位补进上一条英雄的说明，不当标题 */
-        if (t.length <= 20 && !/[。！？；，、：:]/.test(t)
+        /* 「10级 / 攻击力 / 基础技能」这类档位补进上一条英雄的说明，不当标题。
+           但「调整英雄受击回复法力值」这类动作开头的是独立条目，不能因为末尾
+           含「法力值」就并入上一张英雄卡；「玄雍士兵攻击速度调整」这种属性名
+           不是动作开头，仍按属性续行并回。 */
+        if (t.length <= 20 && !ACTION_HEAD_RE.test(t) && !/[。！？；，、：:]/.test(t)
           && (TIER_LABEL_RE.test(t) || ATTR_ADJ_LABEL_RE.test(t))) {
           /* 按原文来：原文把标签和内容写在同一行才直接接，否则标签独占一行 */
           const body = String(it.d || '');
@@ -226,6 +232,14 @@ function parseNotice(html) {
           }
         }
       }
+      /* 「品阶调整 4→5」这类整段补充，属于上一张英雄卡，不单独成卡（18966664 李信） */
+      if (!it.t && it.d && lastHeroItem && grp.items[grp.items.length - 1] === lastHeroItem
+        && /^(品阶|品质|价格|星级|费用|等级)调整(?:\s|[：:]|$)/.test(String(it.d).trim())) {
+        lastHeroItem.d = joinCard(lastHeroItem.d, String(it.d).trim());
+        addSrc(lastHeroItem, it.src || String(it.d).trim());
+        lastHeroItem._cont = false;
+        return;
+      }
       /* 英雄条目后面单独成段的档位 / 属性行并回这名英雄，不另起空标题卡：
          「10级：…」「10级技能：…」「机械仆从攻击速度：…」（18915134 的梦奇 / 米莱狄） */
       if (!it.t && it.d && lastHeroItem && grp.items[grp.items.length - 1] === lastHeroItem
@@ -236,10 +250,12 @@ function parseNotice(html) {
         return;
       }
       /* 上一条只有标题、正文还在下一段：原文常把加粗标题单独放一段，
-         中间还可能夹一个只有图片的空段，正文不能另起一张无标题卡 */
+         中间还可能夹一个只有图片的空段，正文不能另起一张无标题卡。
+         三级标签同样适用（「备战时间调整」+ 回合表、「技能调整」+ 对照），
+         否则会拆成「空壳标签 + 无名卡」两张 */
       if (!it.t && it.d && grp.items.length) {
         const prev = grp.items[grp.items.length - 1];
-        if (prev.t && !prev.sub && !prev.d) {
+        if (prev.t && !prev.d) {
           prev.d = String(it.d);
           prev._raw = prev._raw || [];
           prev._cont = !!it._cont;
@@ -402,8 +418,15 @@ function parseNotice(html) {
     const SUB_OWNER_RE = /^(技能|卡牌效果|基础技能|被动技能|主动技能|技能效果|专属|秘技)(调整|强化|效果调整)$/;
     const CMP_LABEL_RE = /^(?:调整前|调整后|觉醒前|觉醒后)(?:[：:]|$)/;
     const prevHasCard = !!grp && grp.items.some(it => !it.sub);
-    const subOwner = !!head && SUB_OWNER_RE.test(head.text.trim()) && lines.length >= 2
-      && CMP_LABEL_RE.test(String(lines[1].text || '').trim()) && prevHasCard;
+    /* 小节标签后面跟的是正文（不是名字/档位）时，仍属于上一条角色卡：
+       「技能调整」+「灵体额外增加200点…」不能新开分组（18966664 大司命） */
+    const subOwnerBody = !!head && SUB_OWNER_RE.test(head.text.trim()) && lines.length >= 2
+      && prevHasCard && !CMP_LABEL_RE.test(String(lines[1].text || '').trim())
+      && !lexLookup(clean(lines[1].text)) && !specialLookup(clean(lines[1].text))
+      && !/^[0-9]{1,3}级/.test(clean(lines[1].text))
+      && clean(lines[1].text).length > 14;
+    const subOwner = (!!head && SUB_OWNER_RE.test(head.text.trim()) && lines.length >= 2
+      && CMP_LABEL_RE.test(String(lines[1].text || '').trim()) && prevHasCard) || subOwnerBody;
     /* 紧跟档位行（40级技能强化）的标签同样不是分组，交给现有流程并回上一条 */
     const tierOwner = !!head && SUB_OWNER_RE.test(head.text.trim()) && lines.length >= 2
       && /^[0-9]{1,3}级|^(?:基础技能|被动技能|主动技能|技能强化)$/.test(String(lines[1].text || '').trim())
@@ -414,6 +437,10 @@ function parseNotice(html) {
       && !subOwner && !tierOwner;
     const boldHead = !!head && head.bold && head.bold === head.text && head.text.length <= 14
       && !/[。！？；：，、]$/.test(head.text)
+      /* 原文用 <h2> 分层时，段首加粗默认是条目（「招募功能」+ 同段正文）；
+         但整行加粗且独占一段、后面另起列表的仍是分组标题（「拍卖优化」）。
+         没有 h2 的旧公告照旧靠段首加粗分组 */
+      && (!hasH2 || lines.length === 1)
       /* 整篇还没有章节（没有 h1）时，首行加粗短名就是分类标题：
          「活动优化」「王牌对决」「新手体验」这类不以调整/更新/修复收尾的
          也要开分组，否则这一段会被整段丢掉（18885635 / 18873181） */
@@ -436,11 +463,14 @@ function parseNotice(html) {
         grp.items.push({ t: mColon[2].trim(), d: '', sub: true });
         lines = lines.slice(1);
         if (!lines.length) return;
-      } else if (!plainCatHead && grp && (!grp.items.length || grp.items.some(it => it.sub && !it._roster))) {
-        /* 刚开的分组还没有条目、或已经有三级标签：接着来的加粗小标题
-           其实是这个分组的下级，不能再开一个同级分组
-           （18916493「英雄调整 → 英雄技能调整 / 卡牌效果调整」） */
-        grp.items.push({ t: head.text, d: '', sub: true });
+      } else if (!plainCatHead && grp && (!grp.items.length
+        || (grp.items[grp.items.length - 1].sub && !grp.items[grp.items.length - 1]._roster)
+        || SUB_LABEL_RE.test(head.text.trim()))) {
+        /* 刚开的分组还没有条目、或紧挨着的上一条是三级标签：接着来的加粗
+           小标题是它的下级，不能再开一个同级分组（18916493「英雄调整 →
+           英雄技能调整 / 卡牌效果调整」）。只看紧邻的上一条，避免一个标签
+           把后面所有普通条目都拖成下级 */
+        grp.items.push({ t: head.raw || head.text, d: '', sub: true });
         lines = lines.slice(1);
         if (!lines.length) return;
       } else {

@@ -138,6 +138,8 @@ function importInto(tipEl) {
     openImportFold();
     return;
   }
+  /* 换了一篇公告：先清掉上一篇的编辑草稿，免得下次打开提示恢复的却是旧内容 */
+  clearDraft();
   state.sections = secs;
   let audit = null, rawText = '', rawHtml = '';
   try {
@@ -169,6 +171,8 @@ function importInto(tipEl) {
   closeImportFold();
   pageIdx = 0;
   buildEditor(); render();
+  /* 刚导入的内容不算「手工改动」：记成已保存，之后真改了才落草稿 */
+  markDraftClean();
   /* 原文配图先拉下来（拿到尺寸才能算高度），加载完自动重排一次 */
   preloadNoticeImgs(secs);
 
@@ -416,6 +420,54 @@ elExportMenu.addEventListener('click', e => {
   doExport(b.dataset.k);
 });
 
+/* 导出失败的提示：按钮上只闪一下「导出失败」，具体原因单独弹一条，留 8 秒可手动关 */
+let exportErrTimer = 0;
+function showExportError(e) {
+  const old = document.querySelector('.failToast');
+  if (old) old.remove();
+  clearTimeout(exportErrTimer);
+  const name = e && e.name;
+  const msg = name === 'NotAllowedError' ? '没有写入权限，换一个文件夹或允许写入后再试'
+    : name === 'QuotaExceededError' ? '磁盘空间不足，清理后再试'
+    : String((e && e.message) || e || '未知错误');
+  const box = document.createElement('div');
+  box.className = 'undoToast failToast';
+  box.innerHTML = `<span class="undoMsg">导出失败：${esc(msg)}</span><button class="failClose" type="button">知道了</button>`;
+  document.body.appendChild(box);
+  const close = () => { clearTimeout(exportErrTimer); if (box.parentNode) box.remove(); };
+  box.querySelector('.failClose').addEventListener('click', close);
+  exportErrTimer = setTimeout(close, 8000);
+}
+
+/* 配图一直不回应时不能无限等：每 15 秒问一次，由用户决定继续等还是缺图导出 */
+const WAIT_IMGS_MS = 15000;
+function askWaitImages() {
+  return new Promise(resolve => {
+    const old = document.querySelector('.waitImgsToast');
+    if (old) old.remove();
+    const box = document.createElement('div');
+    box.className = 'undoToast waitImgsToast';
+    box.innerHTML = '<span class="undoMsg">配图一直没加载出来</span>'
+      + '<button class="waitMore" type="button">继续等</button>'
+      + '<button class="waitSkip" type="button">不等了，直接导出（会缺图）</button>';
+    document.body.appendChild(box);
+    const done = v => { box.remove(); resolve(v); };
+    box.querySelector('.waitMore').addEventListener('click', () => done('wait'));
+    box.querySelector('.waitSkip').addEventListener('click', () => done('export'));
+  });
+}
+async function waitNoticeImgsOrAsk() {
+  for (;;) {
+    if (!Object.keys(NOTICE_IMG_TASKS).length) return true;
+    const r = await Promise.race([
+      noticeImgsReady().then(() => 'done'),
+      new Promise(res => setTimeout(res, WAIT_IMGS_MS, 'timeout'))
+    ]);
+    if (r === 'done') return true;
+    if (await askWaitImages() === 'export') return false;
+  }
+}
+
 async function doExport(choice) {
   const btn = document.getElementById('btnExport');
   const label = btn.textContent;
@@ -430,10 +482,10 @@ async function doExport(choice) {
     applyPartFilter();
     render();
   };
-  /* 原文配图没加载完就导出，导出的版面会缺图：等一等再重排 */
+  /* 原文配图没加载完就导出，导出的版面会缺图：限时等待，超时由用户选择是否缺图导出 */
   const waitingPics = Object.keys(NOTICE_IMG_TASKS).length > 0;
   if (waitingPics) btn.textContent = '等配图加载…';
-  await noticeImgsReady();
+  await waitNoticeImgsOrAsk();
   render();   /* 顺便清掉输入防抖，保证导出的是最新内容 */
   const ctx = cv.getContext('2d');
   const total = pagesCache.length;
@@ -455,7 +507,8 @@ async function doExport(choice) {
     try {
       dir = await window.showDirectoryPicker({ mode: 'readwrite', id: 'wxq-png' });
     } catch (e) {
-      if (e && e.name === 'AbortError') { btn.disabled = false; return; }
+      /* 取消选目录 = 这次导出没发生：按钮和预览范围都还原成导出前的样子 */
+      if (e && e.name === 'AbortError') { btn.disabled = false; btn.textContent = label; restore(); return; }
       dir = null;   /* 浏览器限制则退回打包下载 */
     }
   }
@@ -505,6 +558,7 @@ async function doExport(choice) {
   } catch (e) {
     console.error(e);
     btn.textContent = '导出失败';
+    showExportError(e);
     exportResetTimer = setTimeout(() => { btn.textContent = label; }, 1800);
   }
   btn.disabled = false;
@@ -706,19 +760,33 @@ function loadRecentList() {
     loadRecentList();
   }
 
-  if (location.protocol === 'file:') {
-    autoFillLatestLocal();
-    return;
-  }
   /* 线上带 ?newsid= 打开时直接填这一篇；没带就自动抓最新一篇。
      上面那行贴链接入口一直留着，想换一篇就粘进去覆盖 */
   const id = new URLSearchParams(location.search).get('newsid');
-  if (id) {
-    autoFill(async w => ({ data: await w.__wxq.autoNotice(id), title: '' }), '正在抓取公告并解析整篇…');
-  } else {
-    autoFill(async w => {
-      const r = await w.__wxq.autoLatest();
-      return { data: r.data, title: r.title };
-    }, '正在找最新一篇更新公告…');
-  }
+  const startFill = () => {
+    if (location.protocol === 'file:') {
+      autoFillLatestLocal();
+      return;
+    }
+    if (id) {
+      autoFill(async w => ({ data: await w.__wxq.autoNotice(id), title: '' }), '正在抓取公告并解析整篇…');
+    } else {
+      autoFill(async w => {
+        const r = await w.__wxq.autoLatest();
+        return { data: r.data, title: r.title };
+      }, '正在找最新一篇更新公告…');
+    }
+  };
+  /* 有未恢复的编辑草稿就先别抓：自动抓取会整体替换内容，把手工改的东西顶掉。
+     提示条上选「恢复」或「丢弃」，选丢弃后才继续原来的自动抓取。
+     带 ?newsid= 视为明确要换一篇，直接抓，旧草稿随导入一起清掉。 */
+  if (id) { startFill(); return; }
+  getDraft().then(rec => {
+    if (rec && Array.isArray(rec.sections) && rec.sections.length) {
+      setImportState('发现编辑草稿');
+      showDraftBar(rec, startFill);
+    } else {
+      startFill();
+    }
+  });
 })();

@@ -115,3 +115,317 @@ function syncTitles() {
 }
 syncTitles();
 
+/* =======================  编辑草稿（自动保存 / 恢复）  ======================= */
+/* 编辑中的章节数据存 IndexedDB 单条记录：图片是 dataURL，localStorage 配额装不下。
+   刷新、误关、浏览器崩溃后重新打开页面，用提示条问要不要恢复，不自动套用。
+   导入成功后把当前内容当作「已保存」（markDraftClean），只有之后真改了才落草稿；
+   否则每次打开都会看到上次自动抓取的公告，白弹一次提示条。 */
+const DRAFT_DB = 'wxq-edit-draft';
+const DRAFT_STORE = 'draft';
+const DRAFT_KEY = 'current';
+let draftDbPromise = null;
+let draftSaveTimer = 0;
+let draftSavedSig = '';
+let draftRestoring = false;
+let pendingDraft = null;
+let draftDiscardHandler = null;
+/* 每次发起保存 / 清空都编号：旧的保存结果不能把新内容标成已保存，
+   还没来得及写入的旧任务在清空后直接作废，避免把上一篇公告又写回草稿。 */
+let draftWriteSeq = 0;
+
+function openDraftDb() {
+  if (draftDbPromise) return draftDbPromise;
+  const opening = new Promise(resolve => {
+    try {
+      if (!window.indexedDB) { resolve(null); return; }
+      const req = indexedDB.open(DRAFT_DB, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(DRAFT_STORE)) db.createObjectStore(DRAFT_STORE);
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
+    } catch (_) { resolve(null); }
+  });
+  draftDbPromise = opening;
+  /* 打开失败后允许下一次重试重新打开，不能一直拿着失败结果 */
+  return opening.then(db => {
+    if (!db) draftDbPromise = null;
+    return db;
+  });
+}
+
+/* 只存编辑器里会改的东西：章节数据 + 日期 / 服务器 / 署名 / 开关 + 原文（右侧原文栏要重建） */
+function draftPayload() {
+  return {
+    savedAt: Date.now(),
+    date: state.date,
+    server: state.server,
+    foot: state.foot,
+    part: state.part,
+    setSplit: !!state.setSplit,
+    mergeParts: !!state.mergeParts,
+    rawText: state.rawText || '',
+    rawHtml: state.rawHtml || '',
+    sections: state.sections
+  };
+}
+/* 内容签名：没改就不重复写库（翻页、重绘也会走到保存入口） */
+function draftSig() {
+  try {
+    return JSON.stringify([state.date, state.server, state.foot, state.setSplit,
+      state.mergeParts, (state.rawText || '').length, (state.rawHtml || '').length, state.sections]);
+  } catch (_) { return ''; }
+}
+let draftSaveChain = Promise.resolve(true);
+let draftSaveFailed = false;
+
+function draftSaveErrorText(err) {
+  const name = err && err.name;
+  const reason = !window.indexedDB ? '这个浏览器不允许保存草稿'
+    : name === 'QuotaExceededError' || name === 'NS_ERROR_DOM_QUOTA_REACHED' ? '浏览器存储空间已满'
+    : name === 'NotAllowedError' || name === 'SecurityError' ? '浏览器禁止了本地保存'
+    : '草稿保存失败';
+  return `${reason}，当前修改还没有存上。请先导出需要的图片，不要直接关闭页面；`
+    + `处理好浏览器空间或权限后，点「重试保存」。`;
+}
+function showDraftSaveError(err) {
+  const bar = document.getElementById('draftBar');
+  const text = document.getElementById('draftBarText');
+  const retry = document.getElementById('draftRetry');
+  const restore = document.getElementById('draftRestore');
+  const discard = document.getElementById('draftDiscard');
+  if (!bar || !text) return;
+  bar.dataset.mode = 'error';
+  bar.hidden = false;
+  text.textContent = (pendingDraft ? '另有一份可恢复的旧草稿；' : '') + draftSaveErrorText(err);
+  if (retry) retry.hidden = false;
+  if (restore) restore.hidden = !pendingDraft;
+  if (discard) discard.hidden = !pendingDraft;
+}
+function flushDraftSave(seq, force) {
+  if (seq !== draftWriteSeq || draftRestoring) return Promise.resolve(false);
+  if (!state.sections || !state.sections.length) return Promise.resolve(false);
+  const sig = draftSig();
+  if (!sig) return Promise.resolve(false);
+  if (!force && sig === draftSavedSig && !draftSaveFailed) return Promise.resolve(true);
+  const payload = draftPayload();
+  return openDraftDb().then(db => new Promise(resolve => {
+    if (seq !== draftWriteSeq || draftSig() !== sig) { resolve(false); return; }
+    if (!db) { resolve({ ok: false, err: null }); return; }
+    let done = false;
+    const finish = result => {
+      if (done) return;
+      done = true;
+      resolve(result);
+    };
+    try {
+      const tx = db.transaction(DRAFT_STORE, 'readwrite');
+      tx.objectStore(DRAFT_STORE).put(payload, DRAFT_KEY);
+      /* 必须等事务真正完成；put 请求成功不等于磁盘已经提交 */
+      tx.oncomplete = () => finish({ ok: true });
+      tx.onabort = () => finish({ ok: false, err: tx.error });
+      tx.onerror = () => finish({ ok: false, err: tx.error });
+    } catch (err) {
+      finish({ ok: false, err });
+    }
+  })).then(result => {
+    if (seq !== draftWriteSeq || draftSig() !== sig) return false;
+    const ok = !!(result && result.ok);
+    if (ok) {
+      draftSavedSig = sig;
+      draftSaveFailed = false;
+      if (pendingDraft) showDraftBar(pendingDraft, draftDiscardHandler);
+      else hideDraftBar();
+    } else {
+      draftSaveFailed = true;
+      showDraftSaveError(result && result.err);
+    }
+    return ok;
+  }).catch(err => {
+    if (seq === draftWriteSeq && draftSig() === sig) {
+      draftSaveFailed = true;
+      showDraftSaveError(err);
+    }
+    return false;
+  });
+}
+/* 返回是否已保存；同一时刻的保存排队执行，避免旧写入覆盖新内容 */
+function saveDraftNow(force) {
+  if (draftRestoring) return Promise.resolve(false);
+  if (!state.sections || !state.sections.length) return Promise.resolve(false);
+  const sig = draftSig();
+  if (!sig) return Promise.resolve(false);
+  if (!force && sig === draftSavedSig && !draftSaveFailed) return Promise.resolve(true);
+  /* 一旦要保存另一个内容，就不能再把更早的同签名当成「库里已经是最新」：
+     旧写入可能已经把数据库改成中间版本，即使后来又改回了旧内容也必须重写。 */
+  draftSavedSig = '';
+  const seq = draftWriteSeq;
+  draftSaveChain = draftSaveChain.then(() => flushDraftSave(seq, !!force));
+  return draftSaveChain;
+}
+function scheduleDraftSave() {
+  if (draftRestoring) return;
+  if (!state.sections || !state.sections.length) return;
+  const sig = draftSig();
+  if (sig && sig !== draftSavedSig) draftSavedSig = '';
+  clearTimeout(draftSaveTimer);
+  draftSaveTimer = setTimeout(() => { saveDraftNow(); }, 1200);
+}
+/* 导入成功：当前内容算「干净」，之后用户真改了才存草稿 */
+function markDraftClean() {
+  clearTimeout(draftSaveTimer);
+  draftSaveTimer = 0;
+  draftSaveFailed = false;
+  draftSavedSig = draftSig();
+  hideDraftBar();
+}
+function getDraft() {
+  return openDraftDb().then(db => new Promise(resolve => {
+    if (!db) { resolve(null); return; }
+    try {
+      const req = db.transaction(DRAFT_STORE, 'readonly').objectStore(DRAFT_STORE).get(DRAFT_KEY);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    } catch (_) { resolve(null); }
+  }));
+}
+function hideDraftBar() {
+  const bar = document.getElementById('draftBar');
+  if (bar) {
+    bar.hidden = true;
+    delete bar.dataset.mode;
+  }
+}
+function deleteStoredDraft(seq) {
+  return openDraftDb().then(db => new Promise(resolve => {
+    if (!db || seq !== draftWriteSeq) { resolve(false); return; }
+    let done = false;
+    const finish = ok => {
+      if (done) return;
+      done = true;
+      resolve(ok);
+    };
+    try {
+      const tx = db.transaction(DRAFT_STORE, 'readwrite');
+      tx.objectStore(DRAFT_STORE).delete(DRAFT_KEY);
+      tx.oncomplete = () => finish(true);
+      tx.onabort = () => finish(false);
+      tx.onerror = () => finish(false);
+    } catch (_) { finish(false); }
+  })).catch(() => false);
+}
+function clearDraft() {
+  clearTimeout(draftSaveTimer);
+  draftSaveTimer = 0;
+  const seq = ++draftWriteSeq;
+  draftSaveFailed = false;
+  draftSavedSig = '';
+  pendingDraft = null;
+  draftDiscardHandler = null;
+  hideDraftBar();
+  /* 与保存走同一条队列：旧写入 → 删除旧草稿 → 之后的新内容保存，
+     不依赖 IndexedDB 对不同事务的隐式调度顺序 */
+  draftSaveChain = draftSaveChain.then(() => deleteStoredDraft(seq));
+}
+/* 草稿是多久以前的：刚刚 / N 分钟前 / N 小时前 / 具体时间 */
+function draftAgeText(ts) {
+  const t = +ts || 0;
+  if (!t) return '';
+  const diff = Date.now() - t;
+  if (diff < 60 * 1000) return '刚刚';
+  if (diff < 60 * 60 * 1000) return Math.floor(diff / 60000) + ' 分钟前';
+  if (diff < 24 * 60 * 60 * 1000) return Math.floor(diff / 3600000) + ' 小时前';
+  const d = new Date(t);
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+function showDraftBar(rec, onDiscard) {
+  const bar = document.getElementById('draftBar');
+  const text = document.getElementById('draftBarText');
+  if (!bar || !rec || !Array.isArray(rec.sections) || !rec.sections.length) return;
+  pendingDraft = rec;
+  draftDiscardHandler = onDiscard || null;
+  const n = rec.sections.reduce((a, s) => a + (s.groups || []).reduce((b, g) => b + (g.items || []).length, 0), 0);
+  const when = draftAgeText(rec.savedAt);
+  if (text) {
+    text.textContent = `发现${when ? when + '的' : '上次'}编辑草稿：`
+      + `${rec.date || '日期未定'} · ${rec.server || '服务器未选'} · ${rec.sections.length} 章 / ${n} 条`;
+  }
+  bar.dataset.mode = 'restore';
+  bar.hidden = false;
+  const retry = document.getElementById('draftRetry');
+  if (retry) retry.hidden = true;
+  const restore = document.getElementById('draftRestore');
+  const discard = document.getElementById('draftDiscard');
+  if (restore) restore.hidden = false;
+  if (discard) discard.hidden = false;
+}
+function restoreDraft(rec) {
+  if (!rec || !Array.isArray(rec.sections) || !rec.sections.length) return;
+  clearTimeout(draftSaveTimer);
+  draftSaveTimer = 0;
+  /* 作废恢复前的保存结果，并在旧写入之后把恢复版本重新写一次，
+     防止慢一步完成的旧内容覆盖刚恢复的草稿 */
+  draftWriteSeq++;
+  draftSaveFailed = false;
+  draftRestoring = true;
+  try {
+    state.date = rec.date || state.date;
+    state.server = rec.server || state.server;
+    state.foot = rec.foot == null ? state.foot : rec.foot;
+    state.part = rec.part === 'out' ? 'out' : 'in';
+    state.setSplit = !!rec.setSplit;
+    state.mergeParts = !!rec.mergeParts;
+    state.rawText = rec.rawText || '';
+    state.rawHtml = rec.rawHtml || '';
+    state.sections = rec.sections;
+    syncTitles();
+    setDateUI();
+    setServerUI();
+    elFoot.value = state.foot;
+    pageIdx = 0;
+    buildEditor();
+    render();
+    setImportState('已恢复上次编辑的草稿');
+  } finally {
+    draftRestoring = false;
+  }
+  draftSavedSig = draftSig();
+  draftSaveFailed = false;
+  hideDraftBar();
+  pendingDraft = null;
+  draftDiscardHandler = null;
+  saveDraftNow(true);
+}
+/* 提示条：恢复 / 丢弃；保存失败时可重试，丢弃后继续自动抓公告 */
+(function initDraftBar() {
+  const bar = document.getElementById('draftBar');
+  if (!bar) return;
+  bar.querySelector('#draftRestore').addEventListener('click', () => {
+    const rec = pendingDraft;
+    if (rec) restoreDraft(rec);
+    else hideDraftBar();
+  });
+  bar.querySelector('#draftDiscard').addEventListener('click', () => {
+    const fn = draftDiscardHandler;
+    clearDraft();
+    if (fn) fn();
+  });
+  const retry = bar.querySelector('#draftRetry');
+  if (retry) retry.addEventListener('click', () => {
+    retry.disabled = true;
+    retry.textContent = '保存中…';
+    saveDraftNow(true).then(ok => {
+      retry.disabled = false;
+      retry.textContent = '重试保存';
+      if (ok) setImportState('草稿已保存');
+    });
+  });
+  /* 切走 / 关页时尽量补存一次：防抖还没到点的改动不丢；
+     若上次失败，即使内容签名相同也再试一次 */
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') saveDraftNow();
+  });
+})();
+
